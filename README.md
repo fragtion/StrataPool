@@ -90,7 +90,9 @@ not speed per chat.
     An A3B model that one PC holds runs best on that PC alone; split it when no single PC holds the quant you want:
     UD-Q8_K_XL on a 22 GB Linux PC (RTX 3060) plus the same laptop, neither of which runs it alone, decoded 31-51
     tok/s and read long prompts at ~1,650-1,680 tok/s (`STRATA_POOL_RAM_HEADROOM_GIB=5` on the coordinator,
-    `STRATA_POOL_PIN_GIB=18` on the laptop: the experts fill both PCs' RAM).
+    `STRATA_POOL_PIN_GIB=18` on the laptop: the experts fill both PCs' RAM). Two 12 GB cards (the 64 GB desktop plus
+    that Linux PC) decode UD-Q8_K_XL at 47.5-49 tok/s vs ~42 on the desktop alone (their cards hold three times the
+    experts), but read long prompts slower (~1,260 vs ~1,700 tok/s).
   - **Strata's own packs** (Compact, Balanced, Ultra: `.strata` files) run on a separate engine, `strata-q4-lite`,
     which has no layer split. StrataPool carries it unchanged, so each PC runs them alone exactly as in Strata, and
     Share requests can use them. **Split layers with these packs is pending.**
