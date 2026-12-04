@@ -16468,7 +16468,8 @@ int main(int argc, char** argv) {
                 if (!pool_link.prefill_recv(T, &fin, &ck, e)) return false;
                 const int64_t D = g.hc * g.n_embd;
                 std::vector<int32_t> nxt;
-                for (int64_t a = 0; a < T; a += kPoolPfRows) {
+                // (no drafter loaded, e.g. a Qwen4 GGUF started without --mtp: the rows only end the chunk)
+                for (int64_t a = 0; use_mtp && a < T; a += kPoolPfRows) {
                     const int64_t nr = std::min(kPoolPfRows, T - a);
                     if (cudaMemcpy(pool_pf_dev, fin + (size_t) a * (size_t) D, (size_t) nr * (size_t) D * 4,
                                    cudaMemcpyHostToDevice) != cudaSuccess) {
