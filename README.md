@@ -80,6 +80,14 @@ not speed per chat.
   ([what Strata needs](https://github.com/Niko1221/Strata#what-you-need)). For Split layers, each needs an NVIDIA
   card (RTX 20 or newer, 8 GB or more) and **the same model and size** installed.
 - A wired network is best. Wi-Fi works, but slower.
+- **Qwen4-35B-A3B** (Strata 0.2.26) comes two ways, and the pool covers one of them:
+  - **Unsloth's GGUF builds** (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS and Unsloth's other quants) run on Strata's own
+    engine compiled for Qwen4's shape. Split layers and Share requests work with them: build that engine with
+    `-DSTRATA_GEOMETRY=q4_lite` (one engine per model shape; a PC that also runs Flash-Next keeps both). The pool
+    runs them without Loop (2 steps): its looped layers would cross the split, so a pool PC starts with Loop off.
+  - **Strata's own packs** (Compact, Balanced, Ultra: `.strata` files) run on a separate engine, `strata-q4-lite`,
+    which has no layer split. StrataPool carries it unchanged, so each PC runs them alone exactly as in Strata, and
+    Share requests can use them. **Split layers with these packs is pending.**
 - DeepSeek-V4.1-Flash is gone since Strata 0.2.14 (StrataPool follows). It had its own engine with no layer split, so
   it never took part in Split layers; an older StrataPool still runs it, and Share requests with it.
 

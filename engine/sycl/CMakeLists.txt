@@ -280,6 +280,9 @@ set(_kernel_files "")
 foreach(k IN LISTS _kernel_cu)
   list(APPEND _kernel_files src/kernels/cuda/${k}.cu)
 endforeach()
+if(STRATA_WITH_LOOP_BUILD)   # q4_lite only: the generic engine sources name the loop adapter entry points
+  list(APPEND _kernel_files src/kernels/loop_adapter_stub.cpp)
+endif()
 strata_resolve(_kernels ${_kernel_files} src/kernels/ngram.cpp src/ngram/ple_reader.cpp src/platform/direct_file.cpp)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_xmx.dp.cpp)   # port-only: the XMX prompt attention
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp)   # port-only: the int8 DPAS (ESIMD) prompt attention
@@ -307,8 +310,23 @@ add_library(strata_prefill STATIC ${_prefill}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_fused_stub.cpp   # upstream's fused int8 kernels: not built here
             ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/xmx_moe.dp.cpp         # A770 port: grouped XMX expert GEMM
             ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/esimd_moe.dp.cpp)       # 151-b70: fused int8 DPAS expert products (ESIMD, Battlemage)
-target_compile_options(strata_prefill PUBLIC -qmkl=sequential)
-target_link_options(strata_prefill PUBLIC -qmkl=sequential)
+# Windows has no oneMKL in the toolchain we build with: the dense prompt GEMM is then the engine's own XMX kernel
+# (src/prefill/xmx_dense_gemm.dp.cpp).  Linux keeps oneMKL unless -DSTRATA_SYCL_NO_ONEMKL=ON; STRATA_DENSE_XMX=1 at run time takes the own
+# kernel in an oneMKL build, for A/B runs.
+if(WIN32)
+  set(_no_mkl_default ON)
+else()
+  set(_no_mkl_default OFF)
+endif()
+option(STRATA_SYCL_NO_ONEMKL "Build without oneMKL (the dense prompt GEMM is the engine's own XMX kernel)" ${_no_mkl_default})
+target_sources(strata_prefill PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/xmx_dense_gemm.dp.cpp)
+if(STRATA_SYCL_NO_ONEMKL)
+  target_compile_definitions(strata_prefill PUBLIC STRATA_SYCL_NO_ONEMKL=1)
+  message(STATUS "Strata SYCL: no oneMKL (own XMX dense GEMM)")
+else()
+  target_compile_options(strata_prefill PUBLIC -qmkl=sequential)
+  target_link_options(strata_prefill PUBLIC -qmkl=sequential)
+endif()
 target_link_libraries(strata_prefill PUBLIC strata_engine)
 
 # Optional TLA data movement for exact FP32 sparse prompt attention on B70.

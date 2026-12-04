@@ -565,6 +565,24 @@ class PoolMainBindsUpstreamNames(unittest.TestCase):
         for name in ("groups", "split"):
             self.assertRegex(head[head.rindex("def main("):], rf"\n        {name} = (\[\]|None) ",
                              f"{name} is not bound before main()'s pool branches")
+        # 0.2.26: upstream's replica / split starts take `extra_args` (the effort level + Loop's think ids): bound before the branches too
+        self.assertRegex(head[head.rindex("def main("):], r"\n        extra_args = ", "extra_args is not bound before main()'s pool branches")
+
+
+class PoolRolesStartWithoutLoop(unittest.TestCase):
+    """Qwen4's Loop (2 steps) reruns layers 16..31, which would cross the PCs' split: a pool role's run config drops it (the engine
+    refuses --loop-adapter on a pool PC), and everything else is kept."""
+
+    def test_pool_cfg_drops_the_loop_keys(self):
+        from serve.server import pool_cfg
+        cfg = {"arch": "qwen4exp_q4_lite", "qwen4_loop": "Qwen4-35B-A3B-Loop.safetensors", "loop_direct_t1": True,
+               "drafting": "off", "args": ["--max-context", "32768"]}
+        got = pool_cfg(cfg)
+        self.assertNotIn("qwen4_loop", got)
+        self.assertNotIn("loop_direct_t1", got)
+        self.assertEqual(got["args"], cfg["args"])
+        self.assertIn("qwen4_loop", cfg)                     # the caller's dict is not changed
+        self.assertEqual(pool_cfg({"arch": "x", "drafting": "off"}), {"arch": "x", "drafting": "off"})
 
 
 class EndAStartThatWaits(unittest.TestCase):
