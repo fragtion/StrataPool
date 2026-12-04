@@ -85,6 +85,9 @@ not speed per chat.
     engine compiled for Qwen4's shape. Split layers and Share requests work with them: build that engine with
     `-DSTRATA_GEOMETRY=q4_lite` (one engine per model shape; a PC that also runs Flash-Next keeps both). The pool
     runs them without Loop (2 steps): its looped layers would cross the split, so a pool PC starts with Loop off.
+    Measured on a 12 GB RTX 3060 PC with 64 GB RAM plus an 8 GB RTX 5060 laptop (1 Gbps): UD-Q4_K_M decodes 53-61
+    tok/s split vs 63-66 on the desktop alone, UD-Q8_K_XL 36-41 vs ~42; long prompts ~1,430-1,700 tok/s either way.
+    An A3B model that one PC holds runs best on that PC alone; split it when no single PC holds the quant you want.
   - **Strata's own packs** (Compact, Balanced, Ultra: `.strata` files) run on a separate engine, `strata-q4-lite`,
     which has no layer split. StrataPool carries it unchanged, so each PC runs them alone exactly as in Strata, and
     Share requests can use them. **Split layers with these packs is pending.**
