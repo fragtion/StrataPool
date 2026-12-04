@@ -52274,6 +52274,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POOL_RAM_HEADROOM_GIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "src/program/generate.cpp",
+     "line": 6802,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "6",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/POOL.md:191"
+   ],
+   "first_commit": "7e3a156e61",
+   "first_date": "2026-10-06",
+   "since": null,
+   "last_commit": "7e3a156e61",
+   "last_date": "2026-10-06",
+   "status": "research",
+   "owner": "pool",
+   "note": "StrataPool: the RAM (GiB) a pool PC may pin for experts and K/V in the split search; =0 no limit",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POOL_SECRET",
    "backends": [
     "cuda-hip"

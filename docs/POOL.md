@@ -187,6 +187,9 @@ the main one, plus one per chat slot when **Several chats at once** is on. The a
 next to the experts when it checks a PC's RAM. On Windows it also keeps a PC's experts and K/V copies under about half
 its RAM, less 2 GiB, because that is roughly what Windows lets a program pin (a 32 GB laptop failed at about 14 GiB
 and ran at 12.7). Set `STRATA_POOL_PIN_GIB=<n>` in a PC's config `env` to give its own limit, or `=0` for none.
+Every PC's free RAM also keeps 6 GiB back for the system, the server and the pinned buffers; a model that misses the
+pool's RAM by a little can lower that with `STRATA_POOL_RAM_HEADROOM_GIB=<n>` (at least 1) in the coordinator's config `env`
+(it sets the room on every PC: keep the PCs free of other big programs then).
 
 ### Parked conversations
 

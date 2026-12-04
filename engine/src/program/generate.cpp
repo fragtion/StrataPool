@@ -6796,7 +6796,11 @@ int main(int argc, char** argv) {
             const double speed = std::max(1.0, (double) sms * (double) khz / 1e6);   // SMs x GHz
             return 0.33 * (84.0 * 2.617) / speed;
         };
-        const int64_t headroom = (int64_t) 6 << 30;   // RAM for the system, the server and the pinned buffers
+        // RAM for the system, the server and the pinned buffers, on every node; STRATA_POOL_RAM_HEADROOM_GIB=<n> (the
+        // coordinator's) sets it, e.g. 5 for a model that misses the pool's RAM by a little on headless PCs
+        int64_t headroom = (int64_t) 6 << 30;
+        if (const char* v = std::getenv("STRATA_POOL_RAM_HEADROOM_GIB"); v != nullptr && *v && std::atof(v) >= 1.0)
+            headroom = (int64_t) (std::atof(v) * 1073741824.0);
         std::vector<strata::pool::NodeCap> nodes;
         {
             strata::pool::NodeCap me;
