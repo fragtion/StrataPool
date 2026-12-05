@@ -245,6 +245,10 @@ target_compile_definitions(strata_metal_kernels PRIVATE
   STRATA_METAL_ENGINE_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/engine/msl"
   STRATA_METAL_DATA_DEFAULT="${STRATA_ROOT}/../terminal/data")
 target_link_libraries(strata_metal_kernels PUBLIC strata_metal_host mtl_rt)
+option(STRATA_METAL_DEV_TOOLS "Debug aids in the Metal window (tools/NANSCAN.md); never in a release build" OFF)
+if(STRATA_METAL_DEV_TOOLS)
+  target_compile_definitions(strata_metal_kernels PRIVATE STRATA_METAL_DEV_TOOLS=1)
+endif()
 
 # StrataPool: generate.cpp carries the pool (coordinator and worker), so the pool's network sources link here too
 add_executable(strata ${S}/program/generate.cpp ${S}/pool/link.cpp ${S}/pool/net.cpp ${S}/pool/protocol.cpp ${S}/pool/split.cpp
