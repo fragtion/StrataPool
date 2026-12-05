@@ -96,9 +96,11 @@ not speed per chat.
   - **Strata's own packs** (Compact, Balanced, Ultra: `.strata` files) run on a separate engine, `strata-q4-lite`,
     which has no layer split. StrataPool carries it unchanged, so each PC runs them alone exactly as in Strata, and
     Share requests can use them. **Split layers with these packs is pending.** On the same 12 GB RTX 3060 desktop
-    alone, Compact decoded 51-54 tok/s (58-60 on code, 44-48 on prose with its MTP drafter) and read long prompts at
-    ~420-500 tok/s, against 60 tok/s and ~1,500 for UD-Q4_K_M in the same session: on this card the GGUF build is the
-    faster Qwen4.
+    alone (Strata 0.2.28, engine 0.1.75, 32K context): Compact decodes 61-63 tok/s (70-74 on code, 57-58 on prose
+    with its MTP drafter) and reads long prompts at ~1,000 tok/s; Balanced 23-26 and Ultra ~18 tok/s (only 31% and
+    24% of their experts fit the card; their drafter does not help), prompts ~210-280. UD-Q4_K_M in the same session:
+    66-67 tok/s, ~2,040 on prompts. On a 12 GB card the GGUF build is the faster Qwen4, except Compact with its
+    drafter on code.
 - DeepSeek-V4.1-Flash is gone since Strata 0.2.14 (StrataPool follows). It had its own engine with no layer split, so
   it never took part in Split layers; an older StrataPool still runs it, and Share requests with it.
 
