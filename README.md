@@ -175,6 +175,9 @@ measured on their own.
 | YusenZhang0601 - [#6543](https://github.com/Niko1221/Strata/pull/6543) (in Strata since 0.2.20) | streamed-K/V attention kernels skip an unmapped page instead of reading out of bounds | |
 | gcp - [#6550](https://github.com/Niko1221/Strata/pull/6550) (in Strata since 0.2.20) | `STRATA_L3_PF=1` (upstream: on by default on a card of 13 GiB or less with 8+ CPU workers and under half the experts cached): while the GPU works, each CPU worker reads its row slice of the next layer's likely CPU experts into its caches; output unchanged, +6% decode measured upstream | each pool PC predicts only its own layers; the coordinator forwards the switch to workers |
 | nmqx - [#6581](https://github.com/Niko1221/Strata/pull/6581) (in Strata since 0.2.20) | `STRATA_SM86_DOWN_WS=6` (opt-in): sm_86 decode down kernels without stack spills for IQ4_NL / Q2_0 down experts, bit-exact, +3.6% measured upstream | the Coder's down experts are those two formats; for an RTX 30 card (the desktop coordinator) |
+| cobra91 - [#7896](https://github.com/Niko1221/Strata/pull/7896) (open PR) | IQ2_XXS / IQ2_XS / IQ2_S down experts on CUDA (`STRATA_D_FMTS` 16/17/22) | the Qwen4 engine (q4_lite) loads ISTA-DASLab's GSQ-RCO packs, which put 2-bit downs on some layers |
+| cobra91 - [#8365](https://github.com/Niko1221/Strata/pull/8365) (open PR; its down-list part) | IQ1_S / IQ1_M down experts on CUDA (`STRATA_D_FMTS` 19/29), on the IQ1_S kernels this fork already carries from #1374 | GSQ-RCO Q2_K_XL's IQ1_S downs |
+| lucasezer - [#8473](https://github.com/Niko1221/Strata/pull/8473) (open PR) | int8 prompt kernels for i-quant downs (IQ2_XXS..IQ3_S, IQ4_XS) | faster prompt reads on the GSQ-RCO packs |
 
 Strata 0.1.40.2 took in [#851](https://github.com/Niko1221/Strata/pull/851), [#789](https://github.com/Niko1221/Strata/pull/789),
 [#813](https://github.com/Niko1221/Strata/pull/813), [#1063](https://github.com/Niko1221/Strata/pull/1063),
