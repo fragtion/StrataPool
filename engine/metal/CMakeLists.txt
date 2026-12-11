@@ -254,7 +254,9 @@ if(STRATA_METAL_DEV_TOOLS)
   target_compile_definitions(strata_metal_kernels PRIVATE STRATA_METAL_DEV_TOOLS=1)
 endif()
 
-add_executable(strata ${S}/program/generate.cpp)
+# StrataPool: generate.cpp carries the pool (coordinator and worker), so the pool's network sources link here too
+add_executable(strata ${S}/program/generate.cpp ${S}/pool/link.cpp ${S}/pool/net.cpp ${S}/pool/protocol.cpp ${S}/pool/split.cpp
+               ${S}/pool/worker.cpp)
 target_link_libraries(strata PRIVATE strata_metal_kernels strata_metal_host strata_metal_kernels)
 # The hy4-flash family switch in generate.cpp is build-guarded; defining this takes it off the refusal path and onto
 # src/hy4flash_gguf/serve.cpp's request loop (opt-in: -DSTRATA_BUILD_HY4_FLASH_METAL=ON).  `strata --families` stays silent about
