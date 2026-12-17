@@ -178,6 +178,10 @@ measured on their own.
 | cobra91 - [#7896](https://github.com/Niko1221/Strata/pull/7896) (in Strata since 0.2.29) | IQ2_XXS / IQ2_XS / IQ2_S down experts on CUDA (`STRATA_D_FMTS` 16/17/22) | the Qwen4 engine (q4_lite) loads ISTA-DASLab's GSQ-RCO packs, which put 2-bit downs on some layers |
 | cobra91 - [#8365](https://github.com/Niko1221/Strata/pull/8365) (its down-list part; in Strata since 0.2.29, which also has the CUDA IQ1_S kernels) | IQ1_S / IQ1_M down experts on CUDA (`STRATA_D_FMTS` 19/29), on the IQ1_S kernels this fork already carries from #1374 | GSQ-RCO Q2_K_XL's IQ1_S downs |
 | lucasezer - [#8473](https://github.com/Niko1221/Strata/pull/8473) (open PR) | int8 prompt kernels for i-quant downs (IQ2_XXS..IQ3_S, IQ4_XS) | faster prompt reads on the GSQ-RCO packs |
+| Kai Leibrandt - [#9996](https://github.com/Niko1221/Strata/pull/9996) (open PR) | a reusable serial MTP draft K/V is repaired when a reply ends at end of turn or at its length; the shared session identity is versioned | Qwen4 with MTP: the next turn keeps its drafts |
+| Celvin Rivas - [#9857](https://github.com/Niko1221/Strata/pull/9857) (open PR) | a tool call in the history is rendered as the model wrote it (argument order kept), so a hybrid model keeps its cached slot | agent sessions on Qwen4 reuse their prompt |
+| persano - [#9875](https://github.com/Niko1221/Strata/pull/9875) (open PR) | SWAR sign negation for IQ3_XXS / IQ3_S (bit-exact; +1.6% upstream) | IQ3 experts (GSQ IQ3_S, UD-IQ3_XXS) |
+| persano - [#9876](https://github.com/Niko1221/Strata/pull/9876) (open PR) | `STRATA_HC_BF16TC=1` (opt-in): a BF16 tensor-core hyper-connection read for 1-8 rows | not measured here |
 
 Strata 0.1.40.2 took in [#851](https://github.com/Niko1221/Strata/pull/851), [#789](https://github.com/Niko1221/Strata/pull/789),
 [#813](https://github.com/Niko1221/Strata/pull/813), [#1063](https://github.com/Niko1221/Strata/pull/1063),
