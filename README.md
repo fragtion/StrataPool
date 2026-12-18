@@ -182,6 +182,10 @@ measured on their own.
 | Celvin Rivas - [#9857](https://github.com/Niko1221/Strata/pull/9857) (open PR) | a tool call in the history is rendered as the model wrote it (argument order kept), so a hybrid model keeps its cached slot | agent sessions on Qwen4 reuse their prompt |
 | persano - [#9875](https://github.com/Niko1221/Strata/pull/9875) (open PR) | SWAR sign negation for IQ3_XXS / IQ3_S (bit-exact; +1.6% upstream) | IQ3 experts (GSQ IQ3_S, UD-IQ3_XXS) |
 | persano - [#9876](https://github.com/Niko1221/Strata/pull/9876) (open PR) | `STRATA_HC_BF16TC=1` (opt-in): a BF16 tensor-core hyper-connection read for 1-8 rows | not measured here |
+| Alon-W - [#10239](https://github.com/Niko1221/Strata/pull/10239) (open PR) | Q3_K: branch-free 6-bit scale decode in the CUDA/HIP expert kernels (bit-exact; -38% Q3_K gate+up kernel time on RDNA2 upstream) | Q3_K experts (Qwen4 GSQ-RCO Q3_K_XXS / Q3_K) |
+| Alon-W - [#10240](https://github.com/Niko1221/Strata/pull/10240) (open PR) | Q2_K / Q3_K down kernels load all four sub16 passes first for 16-item rows (bit-exact; -11 to -18% Q3_K down kernel time upstream) | Q2_K / Q3_K down experts at n_ff 512 (Qwen4) |
+| yidinghan - [#10160](https://github.com/Niko1221/Strata/pull/10160) (open PR) | `STRATA_PARK_ASYNC` pinned staging steps down 4 -> 2 -> 1 -> 0.5 MiB instead of turning async parks off when a 4 MiB pinned buffer is refused | pool PCs run `STRATA_PARK_ASYNC=1`: parks stay async under tight page-locked memory |
+| yidinghan - [#10153](https://github.com/Niko1221/Strata/pull/10153) (open PR) | the automatic conversation cache reserves room for an unlocked, memory-mapped PLE table (and warns when an explicit size crowds it) | Qwen4 on RAM-tight PCs (laptop, desktop2): parked conversations no longer push the n-gram table out to disk |
 
 Strata 0.1.40.2 took in [#851](https://github.com/Niko1221/Strata/pull/851), [#789](https://github.com/Niko1221/Strata/pull/789),
 [#813](https://github.com/Niko1221/Strata/pull/813), [#1063](https://github.com/Niko1221/Strata/pull/1063),
