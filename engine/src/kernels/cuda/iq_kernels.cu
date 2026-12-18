@@ -30,6 +30,7 @@
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#include "strata/kernels/q3_k_scale.hpp"
 #include "strata/kernels/pdl.hpp"
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
@@ -734,13 +735,7 @@ __device__ __forceinline__ float vec_dot_q2_K_q8_1(const void* __restrict__ vbq,
     return d8 * (dm.x * (float) sumi - dm.y * (float) sumu);
 }
 // Q3_K (ggml type 11, 110 B / 256 values): 8 calls of 32 values (iqs in 0..7 = two 16-value sub-blocks with 6-bit signed scales).
-__device__ __forceinline__ int q3_k_scale_at(const uint8_t* __restrict__ scales, int is) {
-    const int us = is < 4  ? ((scales[is] & 0xF) | (((scales[is + 8] >> 0) & 3) << 4)) :
-                   is < 8  ? ((scales[is] & 0xF) | (((scales[is + 4] >> 2) & 3) << 4)) :
-                   is < 12 ? ((scales[is - 8] >> 4) | (((scales[is] >> 4) & 3) << 4)) :
-                             ((scales[is - 8] >> 4) | (((scales[is - 4] >> 6) & 3) << 4));
-    return us - 32;
-}
+// q3_k_scale_at: strata/kernels/q3_k_scale.hpp (branch-free; the per-lane four-way select diverged on RDNA).
 __device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
     const block_q3_K* b = (const block_q3_K*) vbq + kbx;
@@ -1206,6 +1201,17 @@ __device__ __forceinline__ int iq2_swar_neg(uint32_t g, uint32_t nib) {
 #endif
 }
 
+__device__ __forceinline__ int iq3_swar_neg(uint32_t g, uint32_t nib) {
+#if STRATA_IQ_W32
+    return iq_sign_negate4(g, nib);
+#else
+    // Every iq3xxs_grid (>= 4) and iq3s_grid (>= 1, odd) byte is nonzero, so (g ^ m) + b negates 1-bit masked bytes with no carry.
+    const uint32_t b = ((nib & 0x0Fu) * 0x00204081u) & 0x01010101u;
+    const uint32_t m = (b << 8) - b;
+    return (int) ((g ^ m) + b);
+#endif
+}
+
 template<> inline constexpr bool kSplit<16> = true;
 template<> struct Split<16> {   // IQ2_XXS
     struct W { int g[8]; int ls; float dw; };
@@ -1366,20 +1372,11 @@ template<> struct Split<18> {   // IQ3_XXS
             r.g[l0 + 0] = iq_sign_negate4((uint32_t) grid_pos.x, s8);
             r.g[l0 + 1] = iq_sign_negate4((uint32_t) grid_pos.y, s8 >> 4);
 #else
-            if constexpr (STAGE_GRID) {
-                // The staged tables hold one mask per 7-bit sign field; bit 7 of the field is the next group's
-                // first sign, which unpack_ksigns cancels, so masking it off is the same value.
-                const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7f;
-                const uint32_t ml = s_grid[256 + v], mh = s_grid[384 + v];
-                r.g[l0 + 0] = (int) ((grid_pos.x ^ ml) + (ml & 0x01010101u));
-                r.g[l0 + 1] = (int) ((grid_pos.y ^ mh) + (mh & 0x01010101u));
-            } else {
-                const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
-                const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-                r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
-                const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-                r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
-            }
+            // SWAR negation from #8517 (bit-exact; skips the sign-mask LDS lookups and __vcmpne4/__vsub4).
+            const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7Fu;
+            const uint32_t s = v | ((__popc(v) & 1u) << 7);
+            r.g[l0 + 0] = iq3_swar_neg((uint32_t) grid_pos.x, s);
+            r.g[l0 + 1] = iq3_swar_neg((uint32_t) grid_pos.y, s >> 4);
 #endif
         }
         r.ls = aux32 >> 28;
@@ -1424,18 +1421,10 @@ template<> struct Split<21> {   // IQ3_S
             r.g[l0 + 0] = iq_sign_negate4((uint32_t) grid_pos.x, signs_packed_8[l0 / 2]);
             r.g[l0 + 1] = iq_sign_negate4((uint32_t) grid_pos.y, signs_packed_8[l0 / 2] >> 4);
 #else
-            if constexpr (STAGE_GRID) {
-                // The staged tables hold the byte masks of a sign byte's bits 0-3 and 4-7; every iq3s_grid byte is
-                // odd, so (g ^ mask) + (mask & 0x01010101) negates the masked bytes with no carry into the next.
-                const uint32_t ml = s_grid[512 + signs_packed_8[l0 / 2]], mh = s_grid[768 + signs_packed_8[l0 / 2]];
-                r.g[l0 + 0] = (int) (((uint32_t) grid_pos.x ^ ml) + (ml & 0x01010101u));
-                r.g[l0 + 1] = (int) (((uint32_t) grid_pos.y ^ mh) + (mh & 0x01010101u));
-            } else {
-                const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
-                const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
-                r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
-                r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
-            }
+            // SWAR negation from #8517 (bit-exact; every iq3s_grid byte is odd).
+            const uint32_t sb = signs_packed_8[l0 / 2];
+            r.g[l0 + 0] = iq3_swar_neg((uint32_t) grid_pos.x, sb);
+            r.g[l0 + 1] = iq3_swar_neg((uint32_t) grid_pos.y, sb >> 4);
 #endif
         }
         r.ls = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
@@ -7177,6 +7166,57 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
             }
             continue;
         }
+        if constexpr (kCanSub16 && (TD == 10 || TD == 11)) if (use_sub16 && n_items == 16) {
+            // A 16-item row (Q2_K / Q3_K down of an n_ff 512 expert) is one item per lane, so the 4 passes below
+            // were 4 serialized DRAM round trips.  Load all 4 passes' items first, then the same per-row arithmetic
+            // (0 + apply, subwarp_sum<16>, one write per row): bitwise the same outputs.
+            const int sub_row = tid >> 4, t16 = tid & 15;
+            const int kbx = t16 / F::ipb, iqs = F::step * (t16 % F::ipb);
+            typename Split<TD>::W rw[4];
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int r = min((int) blockIdx.x * LDS_RB + p * 16 + sub_row, nrow - 1);
+                rw[p] = Split<TD>::template load<kStageSplit>(blob + L.down_off + (size_t) r * L.d_row, kbx, iqs, sgrid);
+            }
+            auto pass16p = [&](auto ntc) {
+                constexpr int NTC = decltype(ntc)::value;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const int r = blockIdx.x * LDS_RB + p * 16 + sub_row;
+                    float s[NTC];
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        s[j] = 0.0f;
+                        s[j] += Split<TD>::apply(rw[p], sh + (size_t) j * hb + kbx * (F::qk / 32), iqs);
+                    }
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const float v = subwarp_sum<16>(s[j]);
+                        if (t16 == 0 && r < nrow) out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = v;
+                    }
+                }
+            };
+            if constexpr (LNT == 8) {
+                switch (cn) {
+                    case 1: pass16p(std::integral_constant<int, 1>{}); break;
+                    case 2: pass16p(std::integral_constant<int, 2>{}); break;
+                    case 3: pass16p(std::integral_constant<int, 3>{}); break;
+                    case 4: pass16p(std::integral_constant<int, 4>{}); break;
+                    case 5: pass16p(std::integral_constant<int, 5>{}); break;
+                    case 6: pass16p(std::integral_constant<int, 6>{}); break;
+                    case 7: pass16p(std::integral_constant<int, 7>{}); break;
+                    default: pass16p(std::integral_constant<int, 8>{}); break;
+                }
+            } else {
+                switch (cn) {
+                    case 1: pass16p(std::integral_constant<int, 1>{}); break;
+                    case 2: pass16p(std::integral_constant<int, 2>{}); break;
+                    case 3: pass16p(std::integral_constant<int, 3>{}); break;
+                    default: pass16p(std::integral_constant<int, 4>{}); break;
+                }
+            }
+            continue;
+        }
         if constexpr (kCanSub16) if (use_sub16) {
             // 16-lane sub-warp (2 rows/warp = 16 rows/pass x 4 passes = 64 rows), 100% active lanes + hoisted load!
             const int sub_row = (tid >> 4);   // 0..15 within block
@@ -8433,10 +8473,10 @@ bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
     const bool q4_d12_ok = strata::core::q4_opt_lossy();
 #endif
     return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && (L.d_type != 12 || q4_d12_ok) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
-           L.n_ff % 128 == 0 && ((L.d_type != 12 && L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
+           L.n_ff % 128 == 0 && (i8_block_vals(L.d_type) != 256 || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
 #else
     return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
-           L.n_ff % 128 == 0 && ((L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
+           L.n_ff % 128 == 0 && (i8_block_vals(L.d_type) != 256 || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
 #endif
            i8_smem_bytes(L.gu_type, L.d_type, 2) <= i8_smem_limit();                  // the smallest tile fits the device's shared memory per block
 }
@@ -8557,6 +8597,12 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
 #endif
     else if (L.d_type == 13) i8_launch<13, false>(tm, a, s);
     else if (L.d_type == 14) i8_launch<14, false>(tm, a, s);
+    else if (L.d_type == 16) i8_launch<16, false>(tm, a, s);   // the i-quant downs (mixed-type builds such as IST-DASLab GSQ-RCO, Unsloth UD-IQ3_S)
+    else if (L.d_type == 17) i8_launch<17, false>(tm, a, s);
+    else if (L.d_type == 18) i8_launch<18, false>(tm, a, s);
+    else if (L.d_type == 21) i8_launch<21, false>(tm, a, s);
+    else if (L.d_type == 22) i8_launch<22, false>(tm, a, s);
+    else if (L.d_type == 23) i8_launch<23, false>(tm, a, s);
     else i8_launch<42, false>(tm, a, s);
     check("native_expert_i8/down");
 }

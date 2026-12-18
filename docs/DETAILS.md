@@ -607,6 +607,13 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   reference is left out, as before (a tool whose MCP server is gone must not fail the session). A request with a deferred tool holds back more tools than
   it declares (Claude Code declares ToolSearch and a `DeferredToolPlaceholder` and names its MCP tools in the conversation), so
   there a call for an undeclared name is returned as a `tool_use`: Claude Code runs it, where text ended the turn.
+- **A call sent back in the history is rendered as the model wrote it.** The parser reads a non-string argument into its
+  value (`True` and `true` are both true, #5979), and a template writes it back with `tojson`; when the model spelled it
+  otherwise (`True`, `1.50`, `+4`, `{"a":1}`, a pretty-printed object, `None`), the prompt of the next turn differs from what
+  the slot holds at that token, and a hybrid model (Qwen4) reads the whole conversation again. The server keeps the written
+  text of such values by the call's id (the last 4,096 calls) and, when the same call (id, name and arguments) comes back,
+  gives the template that text. Only for templates that write a string argument as it is (the XML form); a call the client
+  changed renders as before. `STRATA_TOOL_ARGS_AS_WRITTEN=0` in the environment turns it off.
 - JSON output: `response_format: {"type":"json_object"}` or `{"type":"json_schema", ...}` on `/v1/chat/completions`. The schema
   must accept only JSON objects at its root (`"type":"object"`, or `anyOf`/`oneOf` of object schemas). Local `#` references
   work and remote ones are refused. This is schema prompting followed by server validation, not grammar-constrained
@@ -857,9 +864,12 @@ tables per token). The scaling is fixed for the whole run, because the KV cache 
 
 A request that continues a chat reads only the part after what the engine already holds: the live session, or one of the
 checkpoints in RAM (up to 6, about 118 MB each, taken at the start of each new assistant turn and every 16K prompt tokens). A
-checkpoint is used only when the prompt starts with exactly its tokens and pictures. The oldest checkpoint, in practice
-the end of the system prompt that every chat of a client shares, is kept for good, so a new chat that shares the prefix
-starts after it. A prompt of 2,048 tokens or more is also checkpointed at the end of its system prompt. Claude Code stamps its
+checkpoint is used only when the prompt starts with exactly its tokens and pictures. The checkpoint at the end of the system
+prompt, which every chat of a client shares, is kept for good, so a new chat that shares the prefix starts after it. It is
+found by its turn boundary, not by age: a system prompt that ends past the first 16K periodic checkpoint still keeps its
+root, and the grid checkpoints before it rotate like any other (under `--prompt-cache-spread` the first of them stays).
+Without such a root the oldest checkpoint holds the pin. A prompt of 2,048 tokens or more is also checkpointed at the end of
+its system prompt. Claude Code stamps its
 system prompt with a billing header that changes on every request; the server pins both stamps so the prompt stays the same.
 
 | Option | Effect |

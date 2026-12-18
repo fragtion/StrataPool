@@ -1989,6 +1989,11 @@ class Telemetry:
         self._stop.set()
         with self._wake:
             self._wake.notify_all()
+        # wait for it to end (a sample in progress takes a moment): a closed server leaves no sampler behind, so the
+        # next server's thread count starts clean (test_responses' NoLeakedSampler raced the previous test's sampler)
+        t = getattr(self, "_thread", None)
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=5.0)
 
     def _wait_next(self) -> None:
         with self._wake:

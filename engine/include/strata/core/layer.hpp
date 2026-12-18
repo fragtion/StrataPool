@@ -343,6 +343,11 @@ int64_t qsa_kv_resident();
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+/// The pinned host copy ONE QSA layer's session state would take with `kv_resident` streamed cells over
+/// `max_cells` (0 when that keeps the whole K/V in VRAM).  Pure arithmetic with the current K/V format (set first):
+/// the pool's split search prices a node's RAM with it before anything is allocated.
+uint64_t qsa_kv_host_layer_bytes(const ModelGeometry& g, int64_t max_cells, int64_t kv_resident);
+
 /// Currently pinned host bytes across lazy streamed states (0 when STRATA_KV_HOST_LAZY is off).
 uint64_t qsa_kv_host_lazy_pinned_bytes();
 /// STRATA_KV_HOST_LAZY=1 (opt-in, Linux): pin the streamed states' host copies up to `cells` (whole steps, grows only).
