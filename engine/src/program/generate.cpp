@@ -18678,6 +18678,9 @@ int main(int argc, char** argv) {
             }
             std::memset(hh, 0, hb);
             ver_b.set_stage(0, node_le, nullptr, hand_b);
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+            ver_b.bind_providers(cuda_providers);   // as the in-PC pipeline: init() refuses a verifier without one (0.1.89)
+#endif
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "strata pool: --pipeline-windows: the second verifier: %s (raise --vram-reserve-mib "
                                      "by ~200, or --pipeline-windows 0)\n", err.c_str());
