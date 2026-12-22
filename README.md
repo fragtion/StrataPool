@@ -144,7 +144,6 @@ measured on their own.
 | [architectds](https://github.com/architectds/Strata) | pipelined decode: the verified window served first, the prompt lookup carried across windows, the gate at 0.10 | **Overlap the PCs**, measured 6% slower than the defaults before, now code +8%, prose -3%, the document answer +3% |
 | BlueKingMuch - [#1163](https://github.com/Niko1221/Strata/pull/1163), [#1164](https://github.com/Niko1221/Strata/pull/1164) (in Strata since 0.1.45) | a parked conversation's reserve kept small | the split's version of #1164's sibling borrow: each PC borrows its own part, so sibling subagents stop re-reading each other's history |
 | Vadim / tirex999 ([DACAN](https://github.com/tirex999/DACAN)) | parked conversations with KV streaming (the idea) | led to parked conversations across the split (above) |
-| AncientMystic - [#855](https://github.com/Niko1221/Strata/pull/855) | the PLE page cache without its 45x read amplification | the lookup table's page cache no longer reads the same pages many times over |
 | Anon - [#652](https://github.com/Niko1221/Strata/pull/652) | only the tokens a verify window hands out are committed | |
 | ATIVX928 - [#1019](https://github.com/Niko1221/Strata/pull/1019) | the int8 K/V gather decodes 8 values per thread | |
 | Maxim Shipko - [#1064](https://github.com/Niko1221/Strata/pull/1064) | commit limits applied after an allocation failure | |
@@ -160,7 +159,6 @@ measured on their own.
 | macintog - [#3971](https://github.com/Niko1221/Strata/pull/3971) (dropped in 0.2.14: Strata's own thinking-budget hold, `GEN hold`, covers it) | the thinking budget's continuation keeps the tokens generated past the cut |  |
 | suifei - [#4340](https://github.com/Niko1221/Strata/pull/4340) (open PR) | a long prompt read keeps clients that count events alive | long pool prompt reads no longer time out in strict clients |
 | Amit Tsur (Tsury) - [#4132](https://github.com/Niko1221/Strata/pull/4132) (in Strata since 0.2.8) | a string argument that quotes a tool call stays exact |  |
-| xrip - [#3404](https://github.com/Niko1221/Strata/pull/3404) (open PR) | an older, shorter copy of the conversation is superseded | frees cache RAM for other conversations |
 | chaog992 - [#3517](https://github.com/Niko1221/Strata/pull/3517) (open PR) | the retention pin follows the system-prompt root |  |
 | merbanan - [#4039](https://github.com/Niko1221/Strata/pull/4039) (in Strata since 0.2.10) | `STRATA_PF_GROUP_SCRATCH`, `STRATA_PF_HC_REGION` (opt-in, bitwise) | forwarded to the workers; see docs/POOL.md |
 | sergiywith - [#2968](https://github.com/Niko1221/Strata/pull/2968) (open PR) | experts staged from the resident arena keep the full ring |  |
@@ -179,13 +177,14 @@ measured on their own.
 | cobra91 - [#8365](https://github.com/Niko1221/Strata/pull/8365) (its down-list part; in Strata since 0.2.29, which also has the CUDA IQ1_S kernels) | IQ1_S / IQ1_M down experts on CUDA (`STRATA_D_FMTS` 19/29), on the IQ1_S kernels this fork already carries from #1374 | GSQ-RCO Q2_K_XL's IQ1_S downs |
 | lucasezer - [#8473](https://github.com/Niko1221/Strata/pull/8473) (open PR) | int8 prompt kernels for i-quant downs (IQ2_XXS..IQ3_S, IQ4_XS) | faster prompt reads on the GSQ-RCO packs |
 | Kai Leibrandt - [#9996](https://github.com/Niko1221/Strata/pull/9996) (open PR) | a reusable serial MTP draft K/V is repaired when a reply ends at end of turn or at its length; the shared session identity is versioned | Qwen4 with MTP: the next turn keeps its drafts |
-| Celvin Rivas - [#9857](https://github.com/Niko1221/Strata/pull/9857) (open PR) | a tool call in the history is rendered as the model wrote it (argument order kept), so a hybrid model keeps its cached slot | agent sessions on Qwen4 reuse their prompt |
-| persano - [#9875](https://github.com/Niko1221/Strata/pull/9875) (open PR) | SWAR sign negation for IQ3_XXS / IQ3_S (bit-exact; +1.6% upstream) | IQ3 experts (GSQ IQ3_S, UD-IQ3_XXS) |
-| persano - [#9876](https://github.com/Niko1221/Strata/pull/9876) (open PR) | `STRATA_HC_BF16TC=1` (opt-in): a BF16 tensor-core hyper-connection read for 1-8 rows | not measured here |
-| Alon-W - [#10239](https://github.com/Niko1221/Strata/pull/10239) (open PR) | Q3_K: branch-free 6-bit scale decode in the CUDA/HIP expert kernels (bit-exact; -38% Q3_K gate+up kernel time on RDNA2 upstream) | Q3_K experts (Qwen4 GSQ-RCO Q3_K_XXS / Q3_K) |
-| Alon-W - [#10240](https://github.com/Niko1221/Strata/pull/10240) (open PR) | Q2_K / Q3_K down kernels load all four sub16 passes first for 16-item rows (bit-exact; -11 to -18% Q3_K down kernel time upstream) | Q2_K / Q3_K down experts at n_ff 512 (Qwen4) |
+| Celvin Rivas - [#9857](https://github.com/Niko1221/Strata/pull/9857) (in Strata since 0.2.37) | a tool call in the history is rendered as the model wrote it (argument order kept), so a hybrid model keeps its cached slot | agent sessions on Qwen4 reuse their prompt |
+| persano - [#9875](https://github.com/Niko1221/Strata/pull/9875) (in Strata since 0.2.37) | SWAR sign negation for IQ3_XXS / IQ3_S (bit-exact; +1.6% upstream) | IQ3 experts (GSQ IQ3_S, UD-IQ3_XXS) |
+| persano - [#9876](https://github.com/Niko1221/Strata/pull/9876) (in Strata since 0.2.37) | `STRATA_HC_BF16TC=1` (opt-in): a BF16 tensor-core hyper-connection read for 1-8 rows | not measured here |
+| Alon-W - [#10239](https://github.com/Niko1221/Strata/pull/10239) (in Strata since 0.2.37) | Q3_K: branch-free 6-bit scale decode in the CUDA/HIP expert kernels (bit-exact; -38% Q3_K gate+up kernel time on RDNA2 upstream) | Q3_K experts (Qwen4 GSQ-RCO Q3_K_XXS / Q3_K) |
+| Alon-W - [#10240](https://github.com/Niko1221/Strata/pull/10240) (in Strata since 0.2.37) | Q2_K / Q3_K down kernels load all four sub16 passes first for 16-item rows (bit-exact; -11 to -18% Q3_K down kernel time upstream) | Q2_K / Q3_K down experts at n_ff 512 (Qwen4) |
 | yidinghan - [#10160](https://github.com/Niko1221/Strata/pull/10160) (open PR) | `STRATA_PARK_ASYNC` pinned staging steps down 4 -> 2 -> 1 -> 0.5 MiB instead of turning async parks off when a 4 MiB pinned buffer is refused | pool PCs run `STRATA_PARK_ASYNC=1`: parks stay async under tight page-locked memory |
 | yidinghan - [#10153](https://github.com/Niko1221/Strata/pull/10153) (open PR) | the automatic conversation cache reserves room for an unlocked, memory-mapped PLE table (and warns when an explicit size crowds it) | Qwen4 on RAM-tight PCs (laptop, desktop2): parked conversations no longer push the n-gram table out to disk |
+| ibbobud - [#10678](https://github.com/Niko1221/Strata/pull/10678) (open PR) | the row-scaled W8A8 verify kernel is defined on every CUDA arch, as its launcher expects | an sm_61-only engine (GTX 10 series) links again |
 
 Strata 0.1.40.2 took in [#851](https://github.com/Niko1221/Strata/pull/851), [#789](https://github.com/Niko1221/Strata/pull/789),
 [#813](https://github.com/Niko1221/Strata/pull/813), [#1063](https://github.com/Niko1221/Strata/pull/1063),
