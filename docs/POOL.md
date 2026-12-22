@@ -126,9 +126,22 @@ gaps (the Linux driver does not). In Strata PR #1748, which runs a layer split a
 94% of a decode run below full clocks and its part of a window took 12-22 ms instead of 3.7-4.1 ms, decode 33.8
 against 41.8 tok/s with its clocks locked. `POOL-CLOCKS.bat` (as administrator, on each PC) holds the graphics clock
 between 75% of its maximum and the maximum and the memory clock at its maximum through `nvidia-smi -lgc` / `-lmc`;
-`POOL-CLOCKS.bat reset` gives them back to the driver, as a reboot does. Not measured on StrataPool's own PCs yet: run
-`pool_bench` with and without it. A laptop GPU or driver may refuse the memory lock (it says so); the graphics lock is
-the one that matters most.
+`POOL-CLOCKS.bat reset` gives them back to the driver, as a reboot does. A laptop GPU or driver may refuse the memory
+lock (it says so).
+
+Measured on an RTX 5060 Laptop running alone (not in a split): the lock changed code speed by nothing and prose by
+about +4%, because the driver rarely chose the slow memory clock; forcing that clock cost 11 to 13%. A locked GPU draws
+about 14 W when idle instead of 3 W, so unlock a laptop when it is not serving. Not measured in a split: run
+`pool_bench` with and without it.
+
+### Slow or uneven speed on a PC that does other things too
+
+By default the engine starts a CPU thread on every physical core except the host's, efficiency cores included, and
+waits for the slowest in every layer, so one busy core slows every token. On an i7-14650HX laptop (8 + 8 cores, 15
+threads) a virus scan or one busy program cut decode by 25 to 45%. `--pool-workers 6` in the model config's `args`
+(Strata's CPU expert workers, not the pool of PCs) kept full speed beside the same load, and was 13% faster on the idle
+PC too; 7 was about as good. As a pool worker, the idle laptop measured the same with 6 and 15. On a CPU with
+efficiency cores, start one or two below the number of performance cores.
 
 ### Windows: large pages and the Low integrity label
 
