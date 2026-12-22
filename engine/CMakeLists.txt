@@ -18,7 +18,7 @@ if(WIN32)
   set(CMAKE_C_FLAGS_DEBUG "-MDd" CACHE STRING "")
   set(CMAKE_CXX_FLAGS_DEBUG "-MDd" CACHE STRING "")
 endif()
-project(strata VERSION 0.1.89 LANGUAGES CXX)
+project(strata VERSION 0.1.90 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -1429,4 +1429,18 @@ if(STRATA_BUILD_NEMOCHONK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/
     message(FATAL_ERROR "STRATA_BUILD_NEMOCHONK requires native NVIDIA CUDA (STRATA_ENABLE_CUDA=ON and STRATA_HIP_GFX906=OFF)")
   endif()
   add_subdirectory(src/nemochonk nemochonk)
+endif()
+
+# ---- strata-glimmer: Meta Muse-Glimmer 1.5 30B GGUF + DFlash-2 + Vision engine (src/glimmer, CUDA + AVX2/AVX-512) ----
+# OFF by default so existing CI presets stay unchanged; zero llama.cpp / zero GGML dependencies.
+option(STRATA_BUILD_MUSE_GLIMMER "Deprecated alias for STRATA_BUILD_GLIMMER (strata-glimmer)" OFF)
+if(STRATA_BUILD_MUSE_GLIMMER)
+  message(WARNING "STRATA_BUILD_MUSE_GLIMMER is deprecated and merged into strata-glimmer; enable -DSTRATA_BUILD_GLIMMER=ON instead.")
+endif()
+option(STRATA_BUILD_GLIMMER "Build strata-glimmer: Muse-Glimmer 1.5 native CUDA + AVX2/AVX-512 engine" ${STRATA_BUILD_MUSE_GLIMMER})
+if(STRATA_BUILD_GLIMMER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/CMakeLists.txt")
+  if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906)
+    message(FATAL_ERROR "STRATA_BUILD_GLIMMER requires native NVIDIA CUDA (STRATA_ENABLE_CUDA=ON and STRATA_HIP_GFX906=OFF)")
+  endif()
+  add_subdirectory(src/glimmer glimmer)
 endif()
