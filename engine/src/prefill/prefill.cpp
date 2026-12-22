@@ -12458,7 +12458,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const bool need_grp = q4s_l || fz_l || group_lm;
         const int want_stage = q4s_l ? std::max(stage_grp(), 128)
                                      : (need_grp ? std::max(stage_grp(), 64) : std::max(STAGE, 32));
-        const int stage_n = m.ring > 0 ? std::min(m.ring, want_stage) : (need_grp ? STAGE_GRP : STAGE);
+        // A group holds up to MMQ_GROUP staged slots until its launch.  Below stream_all_min() the layout's ring is STAGE (8)
+        // slots, so a group's later experts were neither resident nor staged and reached the kernel as null pointers (upstream
+        // #10692 / #10701 / #10724).  Every layout holds at least STAGE_GRP staging buffers (stage_slots(), the slab): use them.
+        const int stage_n = need_grp ? std::min(std::max(m.ring, STAGE_GRP), want_stage)
+                                     : (m.ring > 0 ? std::min(m.ring, want_stage) : STAGE);
         const int max_grp_exps = q4s_l ? kQ4sLmGroupMax : MMQ_GROUP;
         const int max_grp_staged = q4s_l ? std::max<int>(1, std::min<int>(kQ4sLmGroupMax, stage_n / 2)) : MMQ_GROUP;
         struct Entry { int32_t e, r0, nr; };
@@ -12637,6 +12641,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 }
                 if (stage_of[u] < 0) {
                     blob_dev = m.cache->device_slot(m.host_res[(size_t) l * NEr + e]);
+                    if (blob_dev == nullptr) { err = "prefill (layer-major): an expert is neither resident nor staged"; return false; }
                     ++stats_.experts_resident;
                     ++lm_resident;
                 } else {
