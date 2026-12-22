@@ -149,7 +149,7 @@ Windows starts a program at the lower of its parent's integrity and its file's m
 sandbox (Claude's Cowork, some sync tools) can carry a **Low** label that every file created in it inherits, and an
 engine running at Low has "Lock pages in memory" taken out of its token: large pages fail with error 1314, and the
 working-set lock that lets Windows pin more of the experts fails too. `POOL-INTEGRITY.bat` (as administrator, on each
-PC) relabels `terminal\engine\*.exe`, the image generator (`terminal\engine-image\`), `terminal\.venv`'s Python and
+PC) relabels `terminal\engine\*.exe` and every `terminal\engine-*\` (the image generator, a second build), `terminal\.venv`'s Python and
 the Python that venv runs to Medium (an install from before Strata 0.2.16 keeps them at the top: those too), the same
 for a Strata install next to the folder
 (`..\strata`) and any venv, folder or `.exe` named on its command line; removes the downloaded-file mark from an
@@ -157,6 +157,11 @@ engine copied from another PC; and says whether the account holds "Lock pages in
 effective at the next logon). A rebuilt, copied or updated engine takes the folder's label again, so run it after
 each one. The folders themselves are left alone. A Low program also cannot write outside Low-labelled folders,
 which is why the image generator could not save its pictures.
+
+Measured with Qwen4-35B-A3B UD-IQ4_XS after the relabel: an RTX 5060 Laptop PC (32 GB of RAM) read a 9.5K-token prompt
+at 2,713-2,746 tok/s instead of about 2,250; an RTX 3060 PC (64 GB) measured the same as before. Decode did not change on
+either. The account that owns the engine file can also relabel it without administrator rights:
+`icacls strata.exe /grant "%USERNAME%:(WO)"`, then `icacls strata.exe /setintegritylevel M`.
 
 ## Testing it on one PC first
 

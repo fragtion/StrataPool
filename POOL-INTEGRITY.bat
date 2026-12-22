@@ -6,7 +6,7 @@ rem A program starts at the LOWER of its parent's integrity and its file's manda
 rem sandbox (Claude's Cowork, some sync tools) can carry a "Low" label that every new file in it inherits; an engine
 rem started at Low gets "Lock pages in memory" stripped from its token, so large pages fail with error 1314 and Windows
 rem pins less RAM.  This script:
-rem   - relabels this folder's terminal\engine\*.exe (and terminal\engine-image\), its terminal\.venv's Python and the
+rem   - relabels this folder's terminal\engine\*.exe (and every terminal\engine-*\), its terminal\.venv's Python and the
 rem     Python that venv runs (pyvenv.cfg "home") to Medium (an older install's engine\ and .venv at the top too),
 rem     plus the same for a Strata install next to this folder (..\strata) and any folder or .exe you name;
 rem   - removes the "downloaded from the internet" mark from the engine folder's files (copied from another PC);
@@ -67,7 +67,8 @@ rem      0.2.16 layout) and at the top (an install from before it)
 :install
 call :target "%~1\terminal\engine"
 call :target "%~1\terminal\.venv"
-call :target "%~1\terminal\engine-image"
+rem engine-*: a second engine beside the first (engine-image, and any build of your own such as engine-q4)
+for /d %%e in ("%~1\terminal\engine-*") do call :target "%%~fe"
 call :target "%~1\engine"
 call :target "%~1\.venv"
 call :target "%~1\engine-image"
