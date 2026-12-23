@@ -289,6 +289,21 @@ What it costs:
   split's slots suit a pool that only works as a split (a model too big for one PC, or one fast PC with a slower
   helper).
 
+## Prompt chunk size
+
+The coordinator sends a long prompt to the workers in chunks, and the next chunk crosses while a worker reads one. The
+automatic size can be 4,700-5,100 tokens, so a 10K prompt is only two chunks and the PCs mostly wait for each other.
+`--prefill 2048` in the coordinator's model config (`args`) kept both PCs busy. A 9.5K-token prompt, tokens a second
+(Qwen3.8 Coder IQ1_M, engine 0.1.92, 1 Gbps):
+
+| Pool | automatic | 2,048 |
+| --- | --- | --- |
+| 12 GB desktop + 12 GB desktop | 710-713 | **1,096-1,135** |
+| 12 GB desktop + 8 GB laptop | 1,059-1,078 | **1,371-1,405** |
+| 12 GB desktop (4 cores) + 8 GB laptop | 966-985 | **1,310-1,345** |
+
+1,536 is about as fast; 1,024 and 3,072 were slower in most pools. Writing speed does not change.
+
 ## Overlap the PCs (one chat)
 
 **Overlap the PCs** in the Pool tab (coordinator; Strata's `--pipeline-windows 2`) lets the coordinator start the next
@@ -303,7 +318,9 @@ says so). Requests with repetition penalties (`penalty_last_n`) overlap too: the
 window after the one before it. Since that measurement the coordinator serves the verified window's layers before a
 guessed one's (a guessed window one layer at a time while the workers run the verified one), guesses more often (the
 gate went from 0.20 to 0.10), and keeps copying from the prompt lookup across windows when the text repeats an earlier
-stretch (all three from architectds' fork, which measured +8.9% on a two-GPU PC). Measured on the same pool with
+stretch (all three from architectds' fork, which measured +8.9% on a two-GPU PC).
+On engine 0.1.92 a desktop + laptop pool wrote code about 9% faster with it (83 against 76 tok/s, six replies each
+way) and prose at the same speed. Earlier, measured on the same pool with
 tools/pool_bench.py (greedy, 2026-10-06), against the defaults: code 55.4 against 51.3 tok/s (+8%), prose 50.5 against
 52.2 (-3%), the answer to a 9.8K-token document 50.1 against 48.8 (+3%). Keep it on if your replies are mostly code;
 compare on your own PCs.
