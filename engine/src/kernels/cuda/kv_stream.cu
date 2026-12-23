@@ -103,6 +103,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         const int32_t* qi = ids + (long long) q * cap;
         for (int i = threadIdx.x; i < width; i += RT) {
             const int b = qi[i] / page_size;
+            if (b < 0 || b >= (int) m.n_blocks) continue;
             if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
             ++lookups;
             const int sl = m.page_table[b];
@@ -110,9 +111,13 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
                 m.slot_stamp[sl] = epoch;
                 m.slot_ref[sl] = 1;
             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-                const int at = atomicAdd(&s_nmiss, 1);   // (from Strata-HotRod 923725274) the list holds n_slots: a miss beyond it
-                if (at < (int) m.n_slots) m.miss_block[at] = b;   // is un-claimed, stays out of VRAM and is flagged as an overflow
-                else m.page_table[b] = -1;                        // below; nothing is written past the list
+                const int idx = atomicAdd(&s_nmiss, 1);
+                if (idx < (int) m.n_slots) {
+                    m.miss_block[idx] = b;
+                } else {
+                    // #10738: never write past miss_block[n_slots] during overflow windows
+                    m.page_table[b] = -1;
+                }
             }
         }
     }
@@ -120,15 +125,16 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int n = (int) m.n_slots, need = s_nmiss < n ? s_nmiss : n;   // never more than the list holds
+    const int need = s_nmiss, n = (int) m.n_slots;
+    const int cap_need = need < n ? need : n;
     int hand = m.ctl[1], got = 0;
-    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
+    for (int scanned = 0; got < cap_need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
         const bool mine = m.slot_stamp[j] == epoch;
         const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
         int total = 0;
         const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
-        const int want = need - got;
+        const int want = cap_need - got;
         if (threadIdx.x == 0) s_cut = RT;
         __syncthreads();
         if (cand && rank == want - 1) s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
@@ -145,8 +151,8 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         __syncthreads();
     }
     // 3. re-point the table; the copy kernel fills the slots
-    const int placed = got < need ? got : need;
-    for (int k = threadIdx.x; k < need; k += RT) {
+    const int placed = got < cap_need ? got : cap_need;
+    for (int k = threadIdx.x; k < cap_need; k += RT) {
         const int b = m.miss_block[k];
         if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
         const int sl = m.miss_slot[k];
@@ -161,7 +167,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
-        if (placed < need || s_nmiss > n) m.ctl[3] += 1;
+        if (placed < need) m.ctl[3] += 1;
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
         c[0] += (unsigned long long) placed;
         c[1] += (unsigned long long) s_lookups;
@@ -339,6 +345,7 @@ struct KvCopyGroupsFlat {
 static_assert(sizeof(KvCopyGroupsFlat<4>) <= 2048, "sm_86 4KB kernel param limit");
 
 __device__ __forceinline__ void probe_block_fast(KvStreamMap& m, int b, int epoch, int& s_nmiss) {
+    if (b < 0 || b >= (int) m.n_blocks) return;
     const int sl = m.page_table[b];
     if (sl >= 0) {
         if (m.slot_stamp[sl] != epoch) {
@@ -346,9 +353,13 @@ __device__ __forceinline__ void probe_block_fast(KvStreamMap& m, int b, int epoc
             m.slot_ref[sl] = 1;
         }
     } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-        const int at = atomicAdd(&s_nmiss, 1);   // the HotRod 923725274 bound, as in resolve_body: the list holds n_slots
-        if (at < (int) m.n_slots) m.miss_block[at] = b;
-        else m.page_table[b] = -1;
+        const int idx = atomicAdd(&s_nmiss, 1);
+        if (idx < (int) m.n_slots) {
+            m.miss_block[idx] = b;
+        } else {
+            // #10738: never write past miss_block[n_slots] during overflow windows
+            m.page_table[b] = -1;
+        }
     }
 }
 
@@ -484,7 +495,7 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
         total_lookups = v;
     }
 
-    const int need = s_nmiss < (int) m.n_slots ? s_nmiss : (int) m.n_slots;   // never more than the list holds
+    const int need = s_nmiss;
     if (need == 0) {
         if (threadIdx.x == 0) {
             m.ctl[0] = epoch;
@@ -499,15 +510,16 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
     __syncthreads();
 
     const int n = (int) m.n_slots;
+    const int cap_need = need < n ? need : n;
     int hand = m.ctl[1], got = 0;
-    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
+    for (int scanned = 0; got < cap_need && scanned < 3 * n; scanned += RT) {
         int j = hand + (int) threadIdx.x;
         if (j >= n) j -= n;
         const bool mine = m.slot_stamp[j] == epoch;
         const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
         int total = 0;
         const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
-        const int want = need - got;
+        const int want = cap_need - got;
         if (threadIdx.x == 0) s_cut = RT;
         __syncthreads();
         if (cand && rank == want - 1) s_cut = threadIdx.x + 1;
@@ -525,8 +537,8 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
         __syncthreads();
     }
 
-    const int placed = got < need ? got : need;
-    for (int k = threadIdx.x; k < need; k += RT) {
+    const int placed = got < cap_need ? got : cap_need;
+    for (int k = threadIdx.x; k < cap_need; k += RT) {
         const int b = m.miss_block[k];
         if (k >= placed) { m.page_table[b] = -1; continue; }
         const int sl = m.miss_slot[k];
@@ -703,17 +715,6 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                              "slot twice\n", (long long) m.n_slots, RT);
         std::exit(1);
     }
-    // the worst case of one call: every row selects `cap` cells over distinct blocks (+2 for the edges).  With 12-row lookup
-    // windows and a small --kv-resident it can exceed the slots (HotRod's 8-row windows could not): said once.  The kernel stays
-    // in bounds and flags the overflow; the cells that did not fit are masked.  Rows share most blocks, so it is rarely near this.
-    static bool said_worst = false;
-    if (!said_worst && n_q * (cap / s.page_size + 2) > m.n_slots) {
-        said_worst = true;
-        std::fprintf(stderr, "kv_stream: %lld rows of up to %lld cells can need %lld blocks at once, more than the %lld "
-                             "slots: if they do, some selected context is left out (counted as an overflow; --kv-resident raises the slots)" "\n",
-                     (long long) n_q, (long long) cap, (long long) (n_q * (cap / s.page_size + 2)), (long long) m.n_slots);
-    }
-
     const cudaStream_t cs = (cudaStream_t) stream;
     const Runs r = runs_of(slots, host, fmt, s);
     if (kv_stream_fast_enabled()) {
