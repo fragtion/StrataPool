@@ -12486,7 +12486,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         extra_args = [*(effort_end or []), *loop_think]
         # the pool's engines (and the Pool tab's role switches, serve/pool.py PoolManager) start from these arguments; the pool
         # carries the MTP drafter's taps between PCs, not DFlash2's, so a pool role runs the MTP (pool_cfg)
-        base_args = strip_pool_args(engine_args(pool_cfg(cfg), exe, announce=pc.role in ("worker", "coordinator"))) + extra_args
+        base_args = list(extra_args)                    # replicas: start_replicas makes each one's arguments for its own cards
+        if not groups:
+            try:
+                base_args = strip_pool_args(engine_args(pool_cfg(cfg), exe, announce=pc.role in ("worker", "coordinator"))) + extra_args
+            except ValueError as e:
+                raise SystemExit(f"[strata] config {e}")
         split = None                                    # split serving (two cards, one model): none on a pool PC
         if pc.role == "worker":
             # the chat engine stays off: the worker engine (serve/pool.py) runs the layers a coordinator assigns

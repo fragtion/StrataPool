@@ -64,7 +64,7 @@ class QueueKeepAlive(unittest.TestCase):
             beat = b'"delta": {}, "finish_reason": null'
             seen, t0 = b"", time.monotonic()
             while seen.count(beat) < 2 and time.monotonic() - t0 < 5:
-                seen += r.fp.readline()
+                seen += r.readline()
             self.assertGreaterEqual(seen.count(beat), 2, seen)
             self.assertNotIn(b'"content": "ok"', seen)    # (still queued: the beats came before any answer)
             self.svc.fifo.release()
@@ -79,7 +79,7 @@ class QueueKeepAlive(unittest.TestCase):
             ping = b'event: ping\ndata: {"type": "ping"}'
             seen, t0 = b"", time.monotonic()
             while seen.count(ping) < 2 and time.monotonic() - t0 < 5:
-                seen += r.fp.readline()
+                seen += r.readline()
             self.assertGreaterEqual(seen.count(ping), 2, seen)
             self.svc.fifo.release()
             rest = r.read()
