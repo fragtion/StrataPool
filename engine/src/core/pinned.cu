@@ -1,5 +1,6 @@
 // src/core/pinned.cu - P2.S1: the pinned host arena and the parallel expert load.
 #include "strata/core/pinned.hpp"
+#include "strata/core/hip_ttm_budget.hpp"
 #include "strata/core/pin_by_need_cap.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/platform/memory.hpp"
@@ -669,7 +670,6 @@ int arena_pin_cap_gib() {
     if (e == nullptr || *e == '\0') return -1;
     if (std::string(e) == "none") return -1;   // 153-igpu: handled by arena_no_register(); no cap otherwise
     if (std::string(e) == "auto") return -2;   // #243: the Windows shared-memory budget sets the sliced pin's cap
-    if (std::string(e) == "none") return -3;   // nothing pinned (`0` stays the whole arena, as documented)
     const int v = std::atoi(e);
     return v < 0 ? -1 : v;
 }
@@ -1203,31 +1203,35 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             cap = (uint64_t) env_gib << 30;
             cap_why = "by STRATA_ARENA_PIN_GIB";
         }
-        if (env_gib == -3 && cap <= 1) {   // STRATA_ARENA_PIN_GIB=none: no slice fits one byte
-            cap = 1;
-            cap_why = "by STRATA_ARENA_PIN_GIB=none (nothing pinned)";
-        }
-#if defined(__linux__) && defined(STRATA_USE_HIP)
+        bool skip_ttm_register = false;
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
         // Linux AMDGPU/TTM limits total pinned GTT pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
-        // Cap auto pinned RAM to 85% of that limit so hipHostRegister never stalls (overflow stays safely in pageable RAM).
+        // Deduct host KV bytes already pinned for long contexts (#11266) so arena registration never exceeds 85%
+        // of ttm.pages_limit and pushes the host into swap thrashing / KFD eviction stalls.
         if (env_gib != 0) {
-            if (std::FILE* tf = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
-                unsigned long long pages = 0;
-                if (std::fscanf(tf, "%llu", &pages) == 1 && pages > 0 && pages < (1ull << 48)) {
-                    const uint64_t ttm_cap = static_cast<uint64_t>(0.85 * static_cast<double>(pages) * 4096.0);
-                    if (ttm_cap > 0 && (cap == 0 || ttm_cap < cap)) {
-                        cap = ttm_cap;
-                        cap_why = "by Linux AMDGPU ttm.pages_limit (85% safe cap; overflow uses pageable RAM)";
-                    }
+            const uint64_t ttm_pages = strata::core::hip_linux_read_ttm_pages_limit();
+            if (ttm_pages > 0) {
+                const uint64_t kv_pinned = strata::core::hip_ttm_kv_pinned_bytes().load(std::memory_order_relaxed);
+                const uint64_t ttm_cap = strata::core::hip_ttm_remaining_pin_bytes(ttm_pages, kv_pinned);
+                if (ttm_cap == 0) {
+                    skip_ttm_register = true;
+                    cap = 0;
+                    cap_why = "by Linux AMDGPU ttm.pages_limit (already filled by pinned host KV; using pageable RAM)";
+                } else if (cap == 0 || ttm_cap < cap) {
+                    cap = ttm_cap;
+                    cap_why = kv_pinned > 0
+                        ? "by Linux AMDGPU ttm.pages_limit net of pinned host KV (85% safe cap; overflow uses pageable RAM)"
+                        : "by Linux AMDGPU ttm.pages_limit (85% safe cap; overflow uses pageable RAM)";
                 }
-                std::fclose(tf);
             }
         }
 #endif
-        const bool capped = cap > 0 && cap < bytes && bounds.size() >= 2;
-        const cudaError_t e = capped ? cudaSuccess :
+        const bool capped = !skip_ttm_register && cap > 0 && cap < bytes && bounds.size() >= 2;
+        const cudaError_t e = (skip_ttm_register || capped) ? cudaSuccess :
             register_range(*this, base, bytes);
-        if (!capped && e == cudaSuccess) {
+        if (skip_ttm_register) {
+            note = "cudaHostRegister skipped (" + cap_why + "); " + note;
+        } else if (!capped && e == cudaSuccess) {
             note = "cudaHostRegister PORTABLE ok; " + note;
             registered_bytes = bytes;
         } else if (bounds.size() >= 2 && (capped || clear_error())) {
