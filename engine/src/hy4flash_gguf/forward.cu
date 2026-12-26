@@ -1814,8 +1814,9 @@ struct ExpertSlices {
         const char* cw = std::getenv("STRATA_HY4_FLASH_CPU_WORKERS");
         const int hw = (int) std::thread::hardware_concurrency();
         const int auto_workers = std::max(4, std::min(at.cpu_miss_worker_cap, hw > 0 ? hw / 2 : 8));
-        const int workers = cw ? std::atoi(cw) : auto_workers;
-        if (workers <= 0) return false;
+        const int asked = cw ? std::atoi(cw) : 0;
+        if (asked < 0) return false;
+        const int workers = asked > 0 ? asked : auto_workers;   // 0 = automatic: what the launcher passes
         cpu_experts = std::make_unique<CpuExperts>(workers);
         cpu_cost.on = cpu_split == CpuSplit::Auto;
         std::fprintf(stderr,"HY4_FLASH_CPU_EXPERTS max_miss=%d workers=%d activation=%s cache_first=%d split=%s arch=%s\n",
