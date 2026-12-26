@@ -222,6 +222,7 @@ struct DenseResidency {
     std::vector<Slot*> slots;
     bool kv_pos_filled = false;    ///< kv_pos[i] == i, so it is written once for the whole reservation
     std::size_t host_bytes = 0;    ///< trunk expert bytes preloaded into the ordinary host file cache
+    bool host_released = false;   ///< the mapped pages of uploaded tensors were handed back once (resident mode, Windows)
     std::size_t bytes = 0;         ///< the dense weights it holds on the device, for a budget line
     // Actual allocated expert capacity and cache counters.
     int tier_slots = 0;            ///< experts the tier can hold

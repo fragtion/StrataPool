@@ -28330,6 +28330,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_VRAM_HEADROOM_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1008,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-26",
+   "since": "v0.2.44",
+   "last_commit": "",
+   "last_date": "2026-12-26",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "StrataPool: VRAM the Hy4 expert tier leaves free, in MiB (default 3 GiB, which leaves a 12 GiB card no expert slot)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_WINDOW",
    "backends": [
     "cuda-hip"

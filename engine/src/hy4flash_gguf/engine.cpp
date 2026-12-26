@@ -952,7 +952,7 @@ int run_impl(int argc, char** argv) {
     // Reserve VRAM for companion DFly2.1 drafter weights + capture buffers before prepare_experts()
     // sizes the expert tier, preventing tight 11-12 GB cards from starving layer-major staging or
     // OOMing at 128K when DFly loads afterwards. Cleared once DFly is loaded in --serve mode.
-    if (const char* dk = flag_value(argc, argv, "--draft"); dk != nullptr && std::strcmp(dk, "dfly") == 0) {
+    if (const char* dk = flag_value(argc, argv, "--draft"); dk != nullptr && (std::strcmp(dk, "dfly") == 0 || std::strcmp(dk, "dfly2.1") == 0)) {
         const char* dm = flag_value(argc, argv, "--draft-model");
         const char* dmax = flag_value(argc, argv, "--draft-max");
         if (!dmax) dmax = flag_value(argc, argv, "--draft-tokens");
@@ -1805,8 +1805,8 @@ int run_impl(int argc, char** argv) {
     bool draft_max_explicit = false;
     DflyWindow draft_window = DflyWindow::fixed;
     if (draft_kind != nullptr) {
-        if (std::string(draft_kind) != "dfly") {
-            std::fprintf(stderr, "\nhy4_flash: --draft %s: only dfly is supported\n", draft_kind);
+        if (std::string(draft_kind) != "dfly" && std::string(draft_kind) != "dfly2.1") {  // the launcher's name for a DFly2.1 file; the loader reads the schema from it
+            std::fprintf(stderr, "\nhy4_flash: --draft %s: only dfly and dfly2.1 are supported\n", draft_kind);
             return 2;
         }
         if (has_flag(argc, argv, "--mtp")) {
