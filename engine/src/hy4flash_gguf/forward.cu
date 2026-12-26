@@ -89,6 +89,10 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#else
+// The two kernel32 calls release_mapped_pages() needs, without windows.h's macros in a CUDA source.
+extern "C" __declspec(dllimport) void* __stdcall GetCurrentProcess(void);
+extern "C" __declspec(dllimport) int __stdcall K32EmptyWorkingSet(void*);
 #endif
 
 
@@ -136,6 +140,9 @@ struct Buf {
         if (p == nullptr) return;
         if (!g_poison) {
             cudaMemset(p, 0, bytes);
+            // The clear runs on the default stream; the pass uploads on its own non-blocking stream, which is not ordered
+            // behind it, so a late clear wiped the first upload (upstream issue 11780: first answer after a start is garbage).
+            cudaStreamSynchronize(nullptr);
             return;
         }
         // 0x7fc00000 is a quiet NaN as float32; written byte-wise so it covers any element type.
@@ -994,15 +1001,33 @@ private:
     bool stop_ = false;
 };
 
+/// VRAM the expert tier leaves free for scratch, graphs and layer-major staging. STRATA_HY4_FLASH_VRAM_HEADROOM_MIB sets it:
+/// the 3 GiB default leaves a 12 GiB card no permanent expert slot at all.
+static std::size_t tier_headroom(std::size_t total_b, std::size_t extra_reserve) {
+    static const long mib = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_VRAM_HEADROOM_MIB");
+        return v ? std::atol(v) : 0L;
+    }();
+    if (mib > 0) return (std::size_t) mib << 20;
+    return extra_reserve > 0
+        ? std::min<std::size_t>((std::size_t) 3584 << 20, std::max<std::size_t>((std::size_t) 3072 << 20, total_b / 8))
+        : ((std::size_t) 5 << 30);
+}
+
+/// Windows counts every page read through the mapped GGUF as in use by this process until it trims it. After an expert has been
+/// copied to pinned RAM those pages are a second copy: hand them to the standby list (pinned memory stays).
+static void release_mapped_pages() {
+#ifdef _WIN32
+    K32EmptyWorkingSet(GetCurrentProcess());
+#endif
+}
+
 /// Leave enough device memory for forward scratch (and any still-unloaded dense weights)
 /// when admitting weights to the expert cache.
 bool room_for(std::size_t bytes, std::size_t extra_reserve = 0) {
     std::size_t free_b = 0, total_b = 0;
     strata::hy4_flash::own::mem_info(&free_b, &total_b);
-    const std::size_t headroom = extra_reserve > 0
-        ? std::min<std::size_t>((std::size_t) 3584 << 20,
-                                std::max<std::size_t>((std::size_t) 3072 << 20, total_b / 8))
-        : ((std::size_t) 5 << 30);
+    const std::size_t headroom = tier_headroom(total_b, extra_reserve);
     const auto budget = strata::hy4_flash::own::device_budget(strata::hy4_flash::own::engine_device(), headroom);
     return budget.free_b > bytes + extra_reserve + budget.reserve_b;   // a failed query leaves free_b at 0: no room, as before
 }
@@ -1814,8 +1839,9 @@ struct ExpertSlices {
         const char* cw = std::getenv("STRATA_HY4_FLASH_CPU_WORKERS");
         const int hw = (int) std::thread::hardware_concurrency();
         const int auto_workers = std::max(4, std::min(at.cpu_miss_worker_cap, hw > 0 ? hw / 2 : 8));
-        const int workers = cw ? std::atoi(cw) : auto_workers;
-        if (workers <= 0) return false;
+        const int asked = cw ? std::atoi(cw) : 0;
+        if (asked < 0) return false;
+        const int workers = asked > 0 ? asked : auto_workers;   // 0 = automatic: what the launcher passes
         cpu_experts = std::make_unique<CpuExperts>(workers);
         cpu_cost.on = cpu_split == CpuSplit::Auto;
         std::fprintf(stderr,"HY4_FLASH_CPU_EXPERTS max_miss=%d workers=%d activation=%s cache_first=%d split=%s arch=%s\n",
@@ -2186,10 +2212,7 @@ struct ExpertSlices {
         if (!reuse.p && want > 0) {
             std::size_t free_b = 0, total_b = 0;
             if (strata::hy4_flash::own::mem_info(&free_b, &total_b) == cudaSuccess) {
-                const std::size_t hr = extra_reserve > 0
-                    ? std::min<std::size_t>((std::size_t) 3584 << 20,
-                                            std::max<std::size_t>((std::size_t) 3072 << 20, total_b / 8))
-                    : ((std::size_t) 5 << 30);
+                const std::size_t hr = tier_headroom(total_b, extra_reserve);
                 const auto db = strata::hy4_flash::own::device_budget(strata::hy4_flash::own::engine_device(), hr);
                 const std::size_t keep = extra_reserve + db.reserve_b;
                 if (db.free_b > keep) {
@@ -3099,7 +3122,7 @@ struct Scratch {
         if(borrowed_layout && bytes<=cap[slot] && bytes>borrowed_used[slot]){
             // Ordinary growth allocates a zeroed Buf. A preplanned maximum capacity must not skip
             // that initialization when a later layer first requests a larger logical shape.
-            if(cudaMemset(buf[slot].p,0,bytes)!=cudaSuccess)throw std::runtime_error("prefill loan: scratch initialization failed");
+            if(cudaMemset(buf[slot].p,0,bytes)!=cudaSuccess || cudaStreamSynchronize(nullptr)!=cudaSuccess)throw std::runtime_error("prefill loan: scratch initialization failed");
             borrowed_used[slot]=bytes;
         }
         // Re-made when it is too small, and also when poisoning is on - or the NaN diagnostic would only
@@ -3742,6 +3765,27 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
     return true;
 }
 
+/// Whether BF16 dense weights are stored as Q8_0. Decided before anything sizes itself by the dense bytes.
+static void resolve_dense_q8(Gguf& gg, const ForwardOptions& opt) {
+    bool want_dense_q8 = false;
+    if (opt.dense_q8 >= 0) {
+        want_dense_q8 = opt.dense_q8 != 0;
+    } else if (const char* v = std::getenv("STRATA_HY4_FLASH_DENSE_Q8")) {
+        want_dense_q8 = std::atoi(v) != 0;
+    } else {
+        std::size_t free_b = 0, total_b = 0;
+        strata::hy4_flash::own::mem_info(&free_b, &total_b);
+        // Auto-enable BF16 -> Q8_0 dense compression on partial-VRAM discrete GPUs (< 36 GiB)
+        // so 11-32 GB cards gain +2.56 GiB VRAM for hot experts and batched Q8_0 prefill GEMMs.
+        constexpr std::size_t kPartialVram = std::size_t(36) << 30;
+        constexpr std::size_t kTightBudget = std::size_t(16) << 30;
+        const ArchTuning at = detect_arch_tuning();
+        want_dense_q8 = (!at.unified_memory && total_b > 0 && total_b < kPartialVram) ||
+                        (opt.expert_vram_bytes > 0 && opt.expert_vram_bytes <= kTightBudget);
+    }
+    gg.set_dense_q8(want_dense_q8);
+}
+
 static void open_expert_tier(ExpertSlices& slices, Gguf& gg, const Geometry& g, const ForwardOptions& opt) {
     const int n_blocks = (int)g.layers.size() - g.n_mtp_blocks;
     std::vector<ExpertSlices::BlockSizes> sizes;
@@ -3830,6 +3874,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
     auto& s = res.work->slices;
     if (opt.resident_experts) {
         s.exclusive = true;
+        resolve_dense_q8(file, opt);   // or the tier is sized for BF16 dense weights that arrive as Q8_0
         open_expert_tier(s, file, g, opt);
         if (!s.tier.p || !s.idx_dev.p || !s.ensure_copy() ||
             (opt.expert_vram_bytes && s.tier_capacity > opt.expert_vram_bytes)) {
@@ -4006,6 +4051,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                 }
             }
         }
+        release_mapped_pages();
     }
     if (cudaStreamSynchronize(s.copy) != cudaSuccess) {
         err = "initial expert upload failed";
@@ -4505,23 +4551,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
 
     // Resolve load-time BF16 -> Q8_0 dense trunk compression before any dense uploads.
     if (!wk.warm && (res == nullptr || res->bytes == 0) && !gg.dense_arena_ready()) {
-        bool want_dense_q8 = false;
-        if (opt.dense_q8 >= 0) {
-            want_dense_q8 = opt.dense_q8 != 0;
-        } else if (const char* v = std::getenv("STRATA_HY4_FLASH_DENSE_Q8")) {
-            want_dense_q8 = std::atoi(v) != 0;
-        } else {
-            std::size_t free_b = 0, total_b = 0;
-            strata::hy4_flash::own::mem_info(&free_b, &total_b);
-            // Auto-enable BF16 -> Q8_0 dense compression on partial-VRAM discrete GPUs (< 36 GiB)
-            // so 11-32 GB cards gain +2.56 GiB VRAM for hot experts and batched Q8_0 prefill GEMMs.
-            constexpr std::size_t kPartialVram = std::size_t(36) << 30;
-            constexpr std::size_t kTightBudget = std::size_t(16) << 30;
-            const ArchTuning at = detect_arch_tuning();
-            want_dense_q8 = (!at.unified_memory && total_b > 0 && total_b < kPartialVram) ||
-                            (opt.expert_vram_bytes > 0 && opt.expert_vram_bytes <= kTightBudget);
-        }
-        gg.set_dense_q8(want_dense_q8);
+        resolve_dense_q8(gg, opt);
     }
 
     // ---- the VRAM tier, opened once per residency, sized from the file's own strides.
@@ -6899,6 +6929,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // capture has nothing it cannot contain. See Work::warm.
     if (res != nullptr && res->work != nullptr) res->work->warm = true;
     gg.report_dense_q8_summary();
+    if (opt.resident_experts && res != nullptr && !res->host_released) { release_mapped_pages(); res->host_released = true; }   // the dense tensors just uploaded
     guard.completed = true;
     return true;
 } catch (const DenseArenaError& e) { err=e.what(); logits_out.clear(); return false; }

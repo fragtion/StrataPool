@@ -147,6 +147,7 @@ function showTab(name) {
   if (location.hash.slice(1) !== tab) history.replaceState(null, "", location.pathname + location.search + (tab === "chat" ? "" : `#${tab}`));
   if (tab === "monitor") { loadMcp(); refreshMetrics(); }
   if (tab === "about") loadConfig();
+  window.dispatchEvent(new CustomEvent("strata:tab", {detail: tab}));   // the Pool tab's pool.js polls while shown
   if (tab === "chat") { autosize(); scrollDown(); }
   else {
     if ($("picture-preview").open) $("picture-preview").close();

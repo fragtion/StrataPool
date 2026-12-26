@@ -291,7 +291,8 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
-    if (dense4_) cudaFree(dense4_);
+
+    if (owns_weights_ && dense4_) cudaFree(dense4_);
     for (int tr = 0; tr < 2; ++tr) {
         for (auto& e : round_exec_[tr]) if (e) cudaGraphExecDestroy(e);
         for (auto& e : step_exec_[tr]) if (e) cudaGraphExecDestroy(e);
@@ -462,6 +463,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         expert_layout_ = shared->expert_layout_;
         expert_blob_bytes_ = shared->expert_blob_bytes_;
         tensors_ = shared->tensors_;
+        dense4_ = shared->dense4_;
+        q4_off_ = shared->q4_off_;
+        hnorm_stream_ = shared->hnorm_stream_;
         owns_weights_ = false;
         owns_draft_head_ = false;
     }
@@ -1384,6 +1388,10 @@ bool MtpDrafter::dual_stream_active() const {
 #endif
 }
 
+bool MtpDrafter::retained_serial_catchup() const {
+    return !mtp_catchup_all() && !dual_stream_active() && !vocab_tier_.enabled();
+}
+
 namespace {
 // #474: what to change when the draft head's token subset does not fit the VRAM left - a smaller subset that setup
 // ships (data/draft_vocab_*.bin; their token counts below), and how to pick it.  The start used to stop at "the draft
@@ -1471,6 +1479,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         dhead_ = shared->dhead_;
         dhead_type_ = shared->dhead_type_;   // the subset's type (the main head's, or Q4_0): -1 failed every --batch-mtp step
         dvocab_ = shared->dvocab_;
+        dvocab_host_ = shared->dvocab_host_;
         n_dvocab_ = shared->n_dvocab_;
         dhead_packed_in_place_ = shared->dhead_packed_in_place_;
         vocab_tier_.init_shared_from(shared->vocab_tier_);

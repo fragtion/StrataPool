@@ -62,6 +62,7 @@ struct ConversationCheckpoint {
     std::vector<ConversationImageKey> imgs;
     std::vector<uint8_t> gdn, ple, tails, dead, block_pos;
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
+    uint64_t pool_id = 0; // POOL: the workers keep their layers' part of this checkpoint under this id
     // STRATA_CKPT_VRAM_SLOTS: the tag of the device copy of `gdn` (0: none).  Set by conversation_checkpoint_save, the
     // only writer of a checkpoint's GDN bytes besides a whole copy (which keeps them equal, so it keeps the tag).
     uint64_t dev_tag = 0;
@@ -247,6 +248,8 @@ struct SavedConversation {
     uint32_t gdsf_hits = 0;
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
+    // POOL: the workers keep their layers' part of this image under this id (0: none)
+    uint64_t pool_id = 0;
     // STRATA_PARK_ASYNC: set while a background copy fills this image's K/V; its deleter waits for that copy, and as
     // one of the last members it runs before any buffer is freed (whichever copy of the image goes last)
     std::shared_ptr<void> pending;
@@ -654,6 +657,7 @@ public:
         const size_t n = entries_.size();
         entries_.clear();
         serials_.clear();
+        guarded_ = 0;
         bytes_ = 0;
         reuse_ = {};
         last_guarded_ = 0;
@@ -809,6 +813,15 @@ public:
             else if (live_extended_by(e, ids, images)) longest = std::max(longest, e.live.ids.size());   // (no checkpoint chain to report)
         }
         return longest;
+    }
+
+    /// POOL: the ids the workers must keep for the parked entries - each image's own and its checkpoints'
+    void pool_ids(std::vector<uint64_t>& images, std::vector<uint64_t>& checkpoints) const {
+        for (const auto& e : entries_) {
+            if (e.pool_id != 0) images.push_back(e.pool_id);
+            for (const auto& c : e.checkpoints)
+                if (c.pool_id != 0) checkpoints.push_back(c.pool_id);
+        }
     }
 
     bool put(SavedConversation&& image, size_t held = 0) {
