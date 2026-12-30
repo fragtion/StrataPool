@@ -7159,9 +7159,13 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                                     std::max<std::size_t>(std::size_t(10) << 30,
                                                           static_cast<std::size_t>(memory.available / 6)))
             : std::size_t(0);
-        const std::size_t safe_headroom = (have_mem && memory.available > host_headroom + (std::size_t(2) << 30))
+        std::size_t safe_headroom = (have_mem && memory.available > host_headroom + (std::size_t(2) << 30))
             ? host_headroom
             : (have_mem ? static_cast<std::size_t>(memory.available / 3) : std::size_t(0));
+        // StrataPool: STRATA_HY4_FLASH_HOST_FLOOR_GIB=N keeps N GiB of host RAM free instead of the 10-12 GiB rule
+        // (a dedicated 64 GB PC holds the resident experts with less; default unchanged).
+        if (const char* fv = std::getenv("STRATA_HY4_FLASH_HOST_FLOOR_GIB"); have_mem && fv != nullptr && std::atof(fv) >= 1.0)
+            safe_headroom = static_cast<std::size_t>(std::atof(fv) * double(1ull << 30));
         if (have_mem && required + safe_headroom > memory.available) {
             const char* ssd_env = std::getenv("STRATA_HY4_FLASH_SSD_STORE");
             const bool allow_ssd = (ssd_env == nullptr) || (std::atoi(ssd_env) != 0);
