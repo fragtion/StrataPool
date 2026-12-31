@@ -48,6 +48,10 @@ public:
     /// POOL: the device bytes `load` would upload for each served name (to price a node's layer range).
     static bool served_bytes(const std::vector<std::string>& shards, bool include_ple_key,
                              std::map<std::string, uint64_t>& out, std::string& err);
+#ifdef STRATA_Q4_LITE
+    /// TP=2 (q4_lite): shard GDN/QSA/shared-expert projections across 2 GPUs (-1 = disabled, 0 or 1 = rank).
+    static void set_tp2_rank(int rank);
+#endif
     /// Layer split: the device bytes `load` would allocate for the matrices of layers [lb, le) - the same walk and
     /// filters, each matrix rounded up to the granule cudaMalloc backs it with (with STRATA_HC_Q8 the Q8_0
     /// hyper-connection rows `load` copies too) - reading the GGUF headers and `table`
@@ -99,5 +103,8 @@ private:
     size_t tensor_count_ = 0;
     uint64_t allocated_ = 0;
     std::vector<uint64_t> layer_bytes_;   ///< uploaded bytes per layer
+#ifdef STRATA_Q4_LITE
+    int tp2_rank_ = -1;
+#endif
 };
 } // namespace strata::core
