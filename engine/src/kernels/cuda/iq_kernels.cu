@@ -10544,7 +10544,12 @@ int i8_switch_raw() {
     static const int s = strata::kernels::i8_switch_parse(std::getenv("STRATA_EXPERT_I8"));
     return s;
 }
-int i8_switch_state() { return strata::kernels::i8_switch_effective(i8_switch_raw(), g_i8_mmq_free.load(std::memory_order_relaxed)); }
+const char* i8_device_gcn();
+int i8_switch_state() {
+    const int raw = i8_switch_raw();
+    if (raw == -1 && strata::kernels::gfx_arch_is(i8_device_gcn(), "gfx1013")) return 0;   // PS5: no dot instructions, FP16 is faster (2.4x on the Coder's prompts)
+    return strata::kernels::i8_switch_effective(raw, g_i8_mmq_free.load(std::memory_order_relaxed));
+}
 // the current device's gcnArchName, read once per device (a HIP card; "" on a CUDA card)
 const char* i8_device_gcn() {
 #if defined(__HIPCC__)

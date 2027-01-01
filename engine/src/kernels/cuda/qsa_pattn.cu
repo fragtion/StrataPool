@@ -22,15 +22,15 @@
 #include <cstdlib>
 #include <cstring>
 
-#if (!defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)) || (defined(__HIPCC__) && !defined(STRATA_HIP_GFX906))
-#define STRATA_PATTN_BUILT 1   // CUDA sm_6x or HIP wave32 RDNA2 (gfx103x, #10133)
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#define STRATA_PATTN_BUILT 1   // CUDA sm_6x
 #include <cuda_fp16.h>
 #elif defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-// PS5 (gfx1013) and the other wave32 AMD cards: STRATA_PS5_PATTN=1 / 2, opt-in.  The lane exchanges run in registers (DPP
-// row_xmask, v_permlanex16) where the device has them (gfx10 and newer), as PR #540's kernel does in qsa_decode_attn.cu.
+// HIP wave32: RDNA2 (gfx103x, STRATA_PATTN_GATED=1, #10133) and the PS5 (gfx1013, STRATA_PS5_PATTN=1 / 2), both opt-in.  The lane
+// exchanges run in registers (DPP row_xmask, v_permlanex16), as PR #540's kernel does in qsa_decode_attn.cu: the same bits.
 #define STRATA_PATTN_BUILT 1
 #define STRATA_PATTN_HIP 1
-#include <hip/hip_fp16.h>
+#include <cuda_fp16.h>
 #else
 #define STRATA_PATTN_BUILT 0
 #endif
@@ -41,8 +41,8 @@
 namespace strata::kernels {
 
 // STRATA_PATTN_SM60=1 (or STRATA_PATTN_GATED=1 on HIP RDNA2) turns it on (read once).
-int pattn_mode() {
 #if STRATA_PATTN_HIP
+static int ps5_pattn_mode() {
     // PS5 STRATA_PS5_PATTN: 1 = the score kernel with q in registers (ps_score_x_kernel), 2 = the score phase of the kernel this
     // replaces (8 cells a step, q in LDS); both with the value kernel that merges as it folds.  The same bits either way.
     static const int hip = [] {
@@ -54,6 +54,11 @@ int pattn_mode() {
         return x;
     }();
     return hip;
+}
+#endif
+int pattn_mode() {
+#if STRATA_PATTN_HIP
+    if (const int ps5 = ps5_pattn_mode(); ps5 != 0) return ps5;
 #endif
     static const int m = [] {
         const char* v = std::getenv("STRATA_PATTN_SM60");
@@ -582,7 +587,7 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
 
 bool sm6x_device() {
 #if STRATA_PATTN_HIP
-    return true;   // (opt-in by STRATA_PS5_PATTN, not by the device)
+    if (ps5_pattn_mode() != 0 || std::getenv("STRATA_PS5_PATTN_PARITY") != nullptr) return true;   // (opt-in by the switch, not by the device)
 #endif
     static int eligible[64] = {};
     int dev = 0;

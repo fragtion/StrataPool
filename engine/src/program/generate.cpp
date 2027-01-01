@@ -11643,6 +11643,8 @@ int main(int argc, char** argv) {
             kqp_cuda_24gb_skv_pre;
         const bool skv_pool_active = strata::core::shared_kv_pool_enabled() || kqp_skv_pre;
         const char* auto_kv_env = ::strata::program::RuntimeConfig::value("STRATA_KV_AUTO_RESIDENT");
+        if (auto_kv_env == nullptr && o.kv_grow)   // PS5: STRATA_PS5_KV_GROW_RESIDENT=1 asks for --kv-grow; the automatic K/V window would turn it off
+            if (const char* v = std::getenv("STRATA_PS5_KV_GROW_RESIDENT"); v != nullptr && v[0] == '1') auto_kv_env = "0";
         const bool kve3_explicit = strata::program::kve3_auto::enabled();
 
         strata::program::kv_auto_spill::AutoKvSpillInput ki{};

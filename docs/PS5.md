@@ -43,4 +43,17 @@ described where the engine reads it and listed in `terminal/data/settings-regist
 
 Hold the GPU clock at full speed while the engine runs (`performance` governor): without it writing is about half as fast.
 
+### Coming from a strata-ps5 config
+
+Strata's defaults have changed since that project's last version. In a config written for it:
+
+- take out `--deterministic`, which now also stops experts from moving between RAM and the GPU, and add
+  `"STRATA_PREFILL_CPU_SHARE": "0"` to `env`. `--pcie-frac 1` stays;
+- add `--lookup-max-t 5`: longer look-ahead windows take GPU memory;
+- add `--conversation-spill-mib 0` if parked conversations should not be written to the drive.
+
+Three newer defaults are left off by themselves here: the context window kept in RAM (when `--kv-grow` and
+`STRATA_PS5_KV_GROW_RESIDENT=1` are set), the 8-bit prompt kernels (gfx1013 has no dot instructions) and
+`HSA_USERPTR_FOR_PAGED_MEM=0` (when any `STRATA_PS5_*` switch is set). Each made the PS5 many times slower.
+
 Not carried from strata-ps5: `--kv q5_1`, `STRATA_SPILL_DIRECT`, and the picture reader that shares the engine's RAM.
