@@ -26478,17 +26478,33 @@ int main(int argc, char** argv) {
                 res_upload();
                 return true;
             };
-            auto w_lend = [&](int64_t tokens, std::string& e) -> bool {
+            // `kv_end`: where this prompt ends.  With a streamed K/V the prompt path's staging for the host copy is part of the lent
+            // region and sized to that (A24.8 #11074: the start-up layout only holds --kv-resident cells), as the serve loop's lend does:
+            // without it a prompt past those cells staged outside its buffer, and a shorter chunk asked for the whole context's.
+            auto w_lend = [&](int64_t tokens, int64_t kv_end, std::string& e) -> bool {
                 if (wp == nullptr || wp->first < 0) return true;   // its own buffers: nothing to lend
-                const int64_t want = request_chunk(tokens, o.prefill_chunk);
+                int64_t want = request_chunk(tokens, o.prefill_chunk);
                 if (want <= 0) return true;
+                const bool streamed = g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1;
+                const int64_t kv_stage = streamed ? std::min<int64_t>(o.max_context, std::max(kv_end, o.kv_resident)) : 0;
+                const bool kv_ok = !streamed || wp->sp->kv_stage_cells() >= std::min<int64_t>(o.max_context, kv_end);
                 if (!wp->lent.empty()) {
-                    if (want <= wp->lent_chunk) return true;
+                    if (want <= wp->lent_chunk && kv_ok) return true;
                     if (!w_refill(e)) return false;
                 }
-                const int32_t first = std::max<int32_t>(wp->first, (int32_t) (wp->cache->slots() - part_slots(*wp, want)));
-                if (want != wp->sp->chunk() || first != wp->first_now) {
-                    if (!wp->sp->relayout(want, wp->cache->device_slot(first), part_bytes(*wp, first), e)) return false;
+                const int64_t lendable = (int64_t) wp->cache->slots() - g_lend_keep;
+                int64_t need = part_slots(*wp, want, -1, kv_stage);
+                while ((need <= 0 || need > lendable) && want > 256) {   // (#2090: the prompt path cuts the chunk itself)
+                    want = std::max<int64_t>(256, want / 2 / 256 * 256);
+                    need = part_slots(*wp, want, -1, kv_stage);
+                }
+                if (need <= 0 || need > lendable) {
+                    e = "no chunk of this prompt fits the slots this worker can lend";
+                    return false;
+                }
+                const int32_t first = (int32_t) (wp->cache->slots() - need);
+                if (want != wp->sp->chunk() || first != wp->first_now || !kv_ok) {
+                    if (!wp->sp->relayout(want, wp->cache->device_slot(first), part_bytes(*wp, first), e, -1, kv_stage)) return false;
                     wp->first_now = first;
                 }
                 bool any = false;
@@ -26822,7 +26838,7 @@ int main(int argc, char** argv) {
                             return a;
                         });
                         apply_pending(true);
-                        if (!w_lend(std::max<int64_t>(segment, T), e)) { fail("lending the prompt path its slots: " + e); fatal = true; break; }
+                        if (!w_lend(std::max<int64_t>(segment, T), p0 + std::max<int64_t>(segment, T), e)) { fail("lending the prompt path its slots: " + e); fatal = true; break; }
                         if (!w_kv_room(p0 + T, e)) { fail(e); fatal = true; break; }
                         sp.set_hand_in(w_rows_in);
                         w_pf_T = 0;
