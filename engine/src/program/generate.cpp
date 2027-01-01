@@ -26706,7 +26706,9 @@ int main(int argc, char** argv) {
                 int64_t want = request_chunk(tokens, o.prefill_chunk);
                 if (want <= 0) return true;
                 const bool streamed = g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1;
-                const int64_t kv_stage = streamed ? std::min<int64_t>(o.max_context, std::max(kv_end, o.kv_resident)) : 0;
+                // past --kv-resident in steps of 16384 cells: a worker learns a prompt's end chunk by chunk, and every new layout refills the lent slots
+                const int64_t kv_stage = !streamed ? 0 : std::min<int64_t>(o.max_context,
+                    kv_end <= o.kv_resident ? o.kv_resident : (kv_end + 16383) / 16384 * 16384);
                 const bool kv_ok = !streamed || wp->sp->kv_stage_cells() >= std::min<int64_t>(o.max_context, kv_end);
                 if (!wp->lent.empty()) {
                     if (want <= wp->lent_chunk && kv_ok) return true;
