@@ -5814,6 +5814,9 @@ int main(int argc, char** argv) {
                              "experts (--vram-reserve-mib keeps VRAM back)\n", o.expert_cache);
         o.expert_cache = -1;
     }
+    // STRATA_POOL_WORKER_FILE=1: a worker whose RAM cannot hold its layers' experts (a console: 8 GB of VRAM, < 7 GB of RAM) keeps
+    // the low-RAM modes: VRAM first, then the budgeted RAM copy, the rest from its drive
+    const bool pool_worker_file = pool_worker && [] { const char* v = std::getenv("STRATA_POOL_WORKER_FILE"); return v != nullptr && v[0] == '1'; }();
     if (pool_any) {
         const char* why = nullptr;
         if (pool_coord && pool_worker) why = "--pool-peers (the coordinator) and --pool-listen (a worker) exclude each other";
@@ -5822,7 +5825,7 @@ int main(int argc, char** argv) {
             why = "a pool node uses one GPU (no --layer-split; the pool is the split)";
         else if (o.vision) why = "images are not supported in a pool yet: turn vision off for the pool's model";
         else if (o.expert_cache_remote[0] > 0) why = "--expert-cache-remote is not supported in a pool";
-        else if (o.mmap_experts || o.resident_cpu_experts)
+        else if ((o.mmap_experts || o.resident_cpu_experts) && !(pool_worker && pool_worker_file))
             why = "the low-RAM modes are not supported in a pool: each PC already holds only its own layers' experts";
         else if (!o.shared_expert_arena.empty()) why = "--shared-expert-arena is not supported in a pool";
         else if (!strata::pool::parse_wire(o.pool_wire, pool_wire) ||
@@ -8682,7 +8685,8 @@ int main(int argc, char** argv) {
         static uint64_t first_avail = 0;
         if (first_avail == 0) first_avail = ra;
         h.set("ram_total", (int64_t) rt);
-        h.set("ram_avail", (int64_t) first_avail);
+        // (a worker that reads its experts from the drive needs no RAM for them: the split search must not count them)
+        h.set("ram_avail", (int64_t) first_avail + (pool_worker_file && o.mmap_experts ? (int64_t) strata::kernels::cpu::expert_layout().total : 0));
         h.set("reserve_mib", (int64_t) o.vram_reserve_mib);
         h.set("kv_resident", o.kv_resident);   // its own --kv-resident: the pinned K/V copies its range will take
         h.set("pin_room", pool_pin_room((int64_t) rt));
@@ -27238,6 +27242,8 @@ int main(int argc, char** argv) {
                                      w_windows ? w_ms_verify / (double) w_windows : 0.0, (long long) w_prefill,
                                      w_ms_prefill > 0 ? 1000.0 * (double) w_prefill / w_ms_prefill : 0.0,
                                      look > 0 ? 100.0 * (double) hits / (double) look : 0.0, w_ckpts.size());
+                        if (const std::string pr = ver.profile_by_t_report(); !pr.empty())   // STRATA_VERIFY_PROFILE=1: this PC's GPU stages
+                            std::fprintf(stderr, "strata pool: GPU stages per window width (ms):\n%s", pr.c_str());
                         std::printf("POOL REQ windows=%lld tokens=%lld prompt=%lld ms_verify=%.1f ms_prompt=%.1f hits=%lld lookups=%lld\n",
                                     (long long) w_windows, (long long) w_tokens, (long long) w_prefill, w_ms_verify,
                                     w_ms_prefill, (long long) hits, (long long) look);
