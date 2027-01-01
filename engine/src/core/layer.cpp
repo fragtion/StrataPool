@@ -2222,10 +2222,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
                                                 st.idx_pooled_rows, stream);
 #endif
     } else {
-        int64_t pooled_rows = st.idx_pooled_rows;
-        if (ep != nullptr && !ep->extra.empty() && ep->extra.back() > 0)   // PS5 STRATA_PS5_POOLED_ELASTIC: only the mapped rows
-            pooled_rows = std::min<int64_t>(pooled_rows, (live_slots + ep->extra.back()) * (s.page_size / s.idx_block));
-        cudaMemsetAsync(st.idx_pooled, 0, (size_t) pooled_rows * s.idx_dim * 4, cs);
+        // PS5 STRATA_PS5_POOLED_ELASTIC: the keys are in the elastic range, their mapped chunks are cleared above
+        const bool in_range = ep != nullptr && !ep->extra.empty() && ep->extra.back() > 0;
+        if (!in_range) cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
         if (st.idx_pooled_q8 != nullptr && st.idx_pooled_q8_meta != nullptr) {
             cudaMemsetAsync(st.idx_pooled_q8, 0, (size_t) st.idx_pooled_rows * e12_row_b, cs);
             cudaMemsetAsync(st.idx_pooled_q8_meta, 0, (size_t) st.idx_pooled_rows * sizeof(uint32_t), cs);

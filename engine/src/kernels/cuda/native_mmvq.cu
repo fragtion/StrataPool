@@ -3982,6 +3982,7 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     if (!wave_skip) STRATA_WAVE_MMVQ(SmallTraits<Weight, Qi>)
 #else
     STRATA_WAVE_MMVQ(SmallTraits<Weight, Qi>)
+#endif
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (ncols == 1 && ps5_wave_single<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, stream)) { launch_check(); return; }
 #endif

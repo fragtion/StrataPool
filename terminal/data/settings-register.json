@@ -59105,6 +59105,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_LOGPOS_HASH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 8598,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "ps5",
+   "note": "PS5 patch, test: a hash of the logits per position",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_LOGPOS_TOPK",
    "backends": [
     "cuda-hip",
@@ -79446,6 +79474,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PLE_FENCE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 3000,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "ps5",
+   "note": "PS5 patch: a fence after the n-gram rows are written for the GPU",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PLE_GGUF",
    "backends": [
     "cuda-hip",
@@ -80180,6 +80236,34 @@
    "status": "research",
    "owner": "kernels/cpu",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POOL_WORKER_FILE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 5819,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "pool",
+   "note": "StrataPool: =1 a pool worker may keep the low-RAM modes (--mmap-experts / --resident-experts) and read its layers' experts from its drive",
    "retire_after": "",
    "retired_in": ""
   },
@@ -84933,6 +85017,1402 @@
    "status": "rollback",
    "owner": "",
    "note": "Metal prompt tile override (`0` to roll back, or a tile pair).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_DEC_SCORER",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 3245,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_DEVPLAN_GATE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 42785,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/core/verify.hpp",
+     "line": 613,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_DIRECT_AHEAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 1558,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_DIRECT_AHEAD_CONCURRENT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 1620,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_DIRECT_AHEAD_MINCONF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 1566,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.5",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_DIRECT_DST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 4834,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_EMBED_STAGED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/native_head.cpp",
+     "line": 967,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_EXPERT_BATCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/ps5_gemm16.cuh",
+     "line": 330,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_EXPERT_BATCH_REF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 14008,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_GDN_PF",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gdn_chunk.cu",
+     "line": 768,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_GEMM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/ps5_gemm16.cuh",
+     "line": 325,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_GEMM_MIN_T",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/ps5_gemm16.cuh",
+     "line": 337,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_GEMM_TAIL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/ps5_gemm16.cuh",
+     "line": 270,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_GEMM_V2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/ps5_gemm16.cuh",
+     "line": 222,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_HOLD_STAGE_CAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 3261,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_KVG_STRESS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 42963,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_KV_DEMOTE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 18972,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_KV_DEMOTE_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 19081,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_KV_GROW_RESIDENT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 12163,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_KV_RESERVE_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 2690,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "2400",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_LM_IMAGE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 12011,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_LM_IMAGE_SELFTEST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 12016,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_MAP_GUARD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/vmm.hpp",
+     "line": 127,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_MMVQ_WAVE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 2085,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 2091,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_PATTN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_pattn.cu",
+     "line": 49,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_PATTN_PARITY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_pattn.cu",
+     "line": 621,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_PCIE_FULL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 5902,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_PC_COPY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 163,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_PLAN_STATS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 182,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_POOLED_ELASTIC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/layer.cpp",
+     "line": 891,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_RAM_ADAPT_MAX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 42813,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_RAM_EARLY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 7771,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_RAM_FOLLOW_CELLS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 18978,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_RAM_RESTORE_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 2684,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "900",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_RAM_TAIL_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 2764,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_RAM_TAIL_PARTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 2768,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_READER_MIN_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 3056,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1800",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_ROUTE_LOG",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 7553,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_SCORES_THREAD_MIN_BLOCKS",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 4813,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "16385",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_STAGE_CAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 3235,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 18693,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_STAGE_GROW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 2713,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_STAGE_KEEP_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 2735,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 3078,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "900",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_STAGE_LOW_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 3101,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "600",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_STAGE_MIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 3237,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_STAGE_NC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 136,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_STAGE_PCIE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 7692,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_STAGE_TRIM_TOKENS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 2729,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_TEST_HOLD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 20336,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PS5_TOPK",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 2924,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "ps5",
+   "note": "PS5 (gfx1013), from strata-ps5: see the comment where it is read; unset = nothing changes",
    "retire_after": "",
    "retired_in": ""
   },
@@ -113125,6 +114605,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_TEST_PLE_DELAY_US",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 7964,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "ps5",
+   "note": "PS5 patch, test: delays the n-gram rows",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_TEST_POOL_DELAY",
    "backends": [
     "sycl"
@@ -117117,6 +118625,40 @@
    "status": "opt-in",
    "owner": "",
    "note": "Opt-in tuning / feature switch added in 0.2.45.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VMM_TRACE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/layer.cpp",
+     "line": 1766,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/vmm.cpp",
+     "line": 337,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "ps5",
+   "note": "PS5 patch, debug: prints every chunk map and unmap",
    "retire_after": "",
    "retired_in": ""
   },
