@@ -26838,16 +26838,16 @@ int main(int argc, char** argv) {
                 res_upload();
                 return true;
             };
-            // `kv_end`: where this prompt ends.  With a streamed K/V the prompt path's staging for the host copy is part of the lent
+            // `kv_end`: where this prompt ends, `kv_need`: where this chunk does (laid out once for the prompt, not again for each chunk).  With a streamed K/V the prompt path's staging for the host copy is part of the lent
             // region and sized to that (A24.8 #11074: the start-up layout only holds --kv-resident cells), as the serve loop's lend does:
             // without it a prompt past those cells staged outside its buffer, and a shorter chunk asked for the whole context's.
-            auto w_lend = [&](int64_t tokens, int64_t kv_end, std::string& e) -> bool {
+            auto w_lend = [&](int64_t tokens, int64_t kv_need, int64_t kv_end, std::string& e) -> bool {
                 if (wp == nullptr || wp->first < 0) return true;   // its own buffers: nothing to lend
                 int64_t want = request_chunk(tokens, o.prefill_chunk);
                 if (want <= 0) return true;
                 const bool streamed = g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1;
                 const int64_t kv_stage = streamed ? std::min<int64_t>(o.max_context, std::max(kv_end, o.kv_resident)) : 0;
-                const bool kv_ok = !streamed || wp->sp->kv_stage_cells() >= std::min<int64_t>(o.max_context, kv_end);
+                const bool kv_ok = !streamed || wp->sp->kv_stage_cells() >= std::min<int64_t>(o.max_context, kv_need);
                 if (!wp->lent.empty()) {
                     if (want <= wp->lent_chunk && kv_ok) return true;
                     if (!w_refill(e)) return false;
@@ -27198,7 +27198,7 @@ int main(int argc, char** argv) {
                             return a;
                         });
                         apply_pending(true);
-                        if (!w_lend(std::max<int64_t>(segment, T), p0 + std::max<int64_t>(segment, T), e)) { fail("lending the prompt path its slots: " + e); fatal = true; break; }
+                        if (!w_lend(std::max<int64_t>(segment, T), p0 + T, p0 + std::max<int64_t>(segment, T), e)) { fail("lending the prompt path its slots: " + e); fatal = true; break; }
                         if (!w_kv_room(p0 + T, e)) { fail(e); fatal = true; break; }
                         sp.set_hand_in(w_rows_in);
                         w_pf_T = 0;
