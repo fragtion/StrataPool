@@ -12084,6 +12084,18 @@ int lm_r_env() {            // 0 auto, 1 vram, 2 host
     }();
     return v;
 }
+// PS5 (gfx1013): the card's memory and the RAM are the same chips, so residual rows in pinned RAM cost almost nothing, while a super-chunk cut
+// short by a nearly full card reads the spilled experts from the SSD again for each piece.  The bigger super-chunk wins there.
+bool lm_r_bigger_wins(int device) {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1013");
+#else
+    (void) device;
+    return false;
+#endif
+}
 // VRAM left free while a prompt runs (the verify windows, the driver): 96 MiB when STRATA_PREFILL_LAYER_MAJOR=1 asked for the walk, 192 MiB when
 // it is on by default (super-chunk buffers are freed via lm_release() right after prefill, before verify graph capture)
 int64_t lm_margin_bytes(bool by_default) {
@@ -12362,6 +12374,10 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
     } else if (sv >= min_s) {
         s_use = sv;
         r_dev = true;
+    }
+    if (mode == 0 && s_use < S && lm_r_bigger_wins(m.device)) {
+        const int64_t sh = fit(false);
+        if (sh > s_use) { s_use = sh; r_dev = false; }
     }
     if (s_use < S && m.borrowed && m.borrow_base != nullptr) {
         borrow_off = (m.borrow_used + 255u) & ~uint64_t(255u);

@@ -50,6 +50,8 @@ Strata's defaults have changed since that project's last version. In a config wr
 - take out `--deterministic`, which now also stops experts from moving between RAM and the GPU, and add
   `"STRATA_PREFILL_CPU_SHARE": "0"` to `env`. `--pcie-frac 1` stays;
 - add `--lookup-max-t 5`: longer look-ahead windows take GPU memory;
+- use `--prefill 2048` at 262K: this engine keeps more experts on the card, and with `4096` a 238K-token prompt was
+  refused ("the K/V cannot grow to this prompt"). Shorter prompts read equally fast with both;
 - add `--conversation-spill-mib 0` if parked conversations should not be written to the drive.
 
 Three newer defaults are left off by themselves here: the context window kept in RAM (when `--kv-grow` and
