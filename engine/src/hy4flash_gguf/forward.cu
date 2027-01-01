@@ -7244,10 +7244,14 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
 #ifdef _WIN32
         // Respect Windows WDDM/working-set pin ceiling: keep >= 12 GiB free RAM and cap pinned expert
         // pool at <= 50% of available physical RAM so OS + host-pinned token_embd (~740 MiB) stay healthy.
-        const size_t pin_budget = (have_mem && memory.available > (12ull << 30))
+        size_t pin_budget = (have_mem && memory.available > (12ull << 30))
             ? std::min<size_t>(static_cast<size_t>(memory.available / 2),
                                static_cast<size_t>(memory.available - (12ull << 30)))
             : std::size_t(0);
+        // STRATAPOOL: STRATA_HY4_FLASH_PIN_GIB=N sets this cap (N >= 1; the driver's own limit still applies). On a 64 GB PC the
+        // automatic one left 16 GiB of a 41 GiB pool pageable: 8.5K prompts at 170 instead of 228 tok/s, replies about 10% slower.
+        if (const char* v = std::getenv("STRATA_HY4_FLASH_PIN_GIB"); v && std::atoll(v) >= 1)
+            pin_budget = static_cast<size_t>(std::atoll(v)) << 30;
 #else
         const size_t pin_budget = std::numeric_limits<size_t>::max();
 #endif

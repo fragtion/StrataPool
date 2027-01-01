@@ -34602,6 +34602,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_PIN_GIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 7253,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "StrataPool: GiB of host RAM the resident expert pool may page-lock on Windows (the automatic cap is half the available RAM, and 12 GiB free).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_PIN_THP",
    "backends": [
     "cuda-hip"
