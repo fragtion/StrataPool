@@ -14820,6 +14820,7 @@ int main(int argc, char** argv) {
             const uint64_t exp_tot_uma = strata::kernels::cpu::expert_layout().total;
             const char* d1151 = ::strata::program::RuntimeConfig::value("STRATA_GFX1151_DEFAULTS");
             if (cudaGetDevice(&ud) == cudaSuccess && cudaGetDeviceProperties(&up, ud) == cudaSuccess && up.integrated &&
+                !strata::kernels::gfx_arch_is(up.gcnArchName, "gfx1013") &&   // PS5: a fixed GPU pool the OS does not count, and the GPU's free figure is that pool's
                 strata::core::detail::host_available_memory(uh)) {
                 const bool is_carveout_96_32 =
 #if !defined(STRATA_HIP_GFX906)
