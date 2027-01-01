@@ -782,6 +782,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 strata::GgufFile gguf(path);
                 for (const auto& tensor : gguf.tensors()) {
                     if (eligible(tensor, include_ple_key) && !outside(tensor.name) &&
+                        !(skip != nullptr && skip->count(tensor.name)) &&   // POOL: another PC's layer, not loaded below either
                         (in_range(tensor.name) || tensor.name.find("ple") != std::string::npos) &&
                         p_seen.insert(tensor.name).second) {
                         auto found = table.table_.find(tensor.name);
@@ -1087,6 +1088,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
+                if (skip != nullptr && skip->count(tensor.name)) continue;   // POOL: another PC's layer
                 if (bf16_as_q8_0(tensor, ref)) {   // #4741: a BF16 projection of the pack, served as Q8_0
 #ifdef STRATA_Q4_LITE
                     const Tp2SliceSpec tsp = tp2_slice_for(tensor.name, ref.ne0, ref.ne1, tp2_r);
@@ -1120,7 +1122,6 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     continue;
                 }
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
-                if (skip != nullptr && skip->count(tensor.name)) continue;   // POOL: another PC's layer
                 // #326: the pack keeps an unquantized (--compat-bf16) key, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
                 if (!ref.quantized() || !is_2d_shape(tensor.shape) ||
