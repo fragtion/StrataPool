@@ -223,7 +223,11 @@ int main(int argc, char** argv) {
     ck(cudaSetDevice(device), "cudaSetDevice");
     cudaDeviceProp prop{};
     ck(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    const bool on_pascal = true;   // an AMD build (PS5 STRATA_PS5_PATTN): the checked entry takes the shapes there too
+#else
     const bool on_pascal = prop.major == 6;
+#endif
     std::mt19937 rng(20261026u);
     Harness hx;
     const auto group = hx.s.n_head / hx.s.n_head_kv;

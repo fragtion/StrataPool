@@ -607,7 +607,11 @@ public:
     /// 0.1.43: the adaptive tier's overlap gate (see AdaptGate).  Refused (false) with the device-planned layers (E-6),
     /// which never ask the host.  The pointer must outlive the verifier's windows.
     bool set_adapt_gate(AdaptGate* g) {
-        if (g != nullptr && (device_plan_ || device_hits_ ||
+        // PS5 (STRATA_PS5_DEVPLAN_GATE=1): the device-planned layers take the gate too - the flip uploads a residency
+        // table without the experts whose copies are still landing, so a group that routes to one is planned by the host,
+        // which waits for its layer's copies (generate.cpp, the 0.1.43 flip)
+        static const bool ps5_dp_gate = [] { const char* v = std::getenv("STRATA_PS5_DEVPLAN_GATE"); return v != nullptr && v[0] == '1'; }();
+        if (g != nullptr && ((device_plan_ && !ps5_dp_gate) || device_hits_ ||
                              device_pcie_fill_active(/*batch_rec=*/false) ||
                              device_pcie_fill_active(/*batch_rec=*/true))) return false;
         adapt_gate_ = g;

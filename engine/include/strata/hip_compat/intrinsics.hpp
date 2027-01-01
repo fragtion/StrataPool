@@ -30,7 +30,7 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
     // RDNA2 and gfx906 (Vega 20 / MI50) have no sudot4 (that is gfx11+), but they have the plain signed v_dot4_i32_i8
     // (dot1-insts): the same signed x signed byte products accumulated modulo 2^32, no clamp.
     return __builtin_amdgcn_sdot4(a, b, c, false);
-#elif (defined(__gfx1012__) || (defined(__gfx1010__) && !defined(STRATA_AMD_COMMUNITY_DOT_OFF))) && \
+#elif (defined(__gfx1012__) || defined(__gfx1013__) || (defined(__gfx1010__) && !defined(STRATA_AMD_COMMUNITY_DOT_OFF))) && \
     !defined(STRATA_GFX1012_PORTABLE_DOT)
     // RDNA1 has no native signed dot4 (gfx1010 has no dot instructions at all). SDWA selects and sign-extends byte
     // operands directly, avoiding separate shift/mask/sign-extension work.  gfx1010 takes this since #4855 (Keoian; no card here

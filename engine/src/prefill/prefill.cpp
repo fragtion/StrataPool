@@ -2251,6 +2251,7 @@ struct Prefill::Impl {
         // stream uploads the next one and downloads the last one while the compute stream works on this one
         float* R2 = nullptr;
         cudaEvent_t ev_in[2] = {}, ev_done[2] = {}, ev_out[2] = {};
+        uint16_t* bdq = nullptr;             // PS5 STRATA_PS5_EXPERT_BATCH: the batched experts' FP16 matrices (a ring of batch + 1)
     } lm;
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
     // STRATA_START_PRE: the first chunk's n-gram rows, gathered into buffer 0 before the run began (prestart_ngram), and whether a
@@ -4263,7 +4264,11 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         }
         // the input branches: the next token's embedding, and this cell's final residual rows
         if (nemb) {
-            nemb->gather_dev(tok, nb, emb, m.cs);
+            if (nemb->staged()) {   // PS5 STRATA_PS5_EMBED_STAGED: the rows of the host's tokens
+                if (!nemb->gather_host(tk.data(), nb, emb, m.cs)) { err = "prefill: the draft tokens' embedding rows"; return false; }
+            } else {
+                nemb->gather_dev(tok, nb, emb, m.cs);
+            }
         } else {
             const auto* codes = (const uint8_t*) wemb->data;
             const auto* scales = (const float*) (codes + wemb->codes_bytes);
@@ -6152,7 +6157,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
             if (nemb) {
-                nemb->gather_dev(m.tok_dev, T, m.emb, m.cs);
+                if (nemb->staged()) {   // PS5 STRATA_PS5_EMBED_STAGED
+                    if (!nemb->gather_host(m.tok_host.data(), T, m.emb, m.cs)) { err = "prefill: the embedding rows could not be read"; return false; }
+                } else {
+                    nemb->gather_dev(m.tok_dev, T, m.emb, m.cs);
+                }
             } else {
                 const auto* codes = (const uint8_t*) wemb->data;
                 const auto* scales = (const float*) (codes + wemb->codes_bytes);
@@ -8155,7 +8164,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // design's last question). Every query is selected again from the pooled keys and `dead` rounded
                     // to fp16 (exactly what an fp16 store reads back); the agreement with the fp32 selection is
                     // printed cumulatively after each chunk's last QSA layer. Debug: syncs per layer.
-                    if (static const bool f16chk = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr; f16chk && !sel_paged_direct) {
+                    // (not with STRATA_PS5_POOLED_ELASTIC: it reads the whole capacity, which is not mapped then)
+                    if (static const bool f16chk = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr; f16chk && !sel_paged_direct && st.idx_pooled_allocation != nullptr) {
                         static float *pooled16 = nullptr, *dead16 = nullptr;
                         static int32_t* ids16 = nullptr;
                         static double shared = 0, cells = 0;
@@ -11997,6 +12007,16 @@ bool lm_force_env() {   // STRATA_PREFILL_LM_FORCE=1 (research): the layer-major
     return v;
 }
 
+bool lm_image_env() {   // STRATA_PS5_LM_IMAGE=1: the layer-major walk takes a picture prompt (one prompt, one stage; lm_prepare)
+    static const bool v = [] { const char* e = std::getenv("STRATA_PS5_LM_IMAGE"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+
+bool lm_image_selftest_env() {   // STRATA_PS5_LM_IMAGE_SELFTEST=1 (test only): lm_run reads a run of text rows as picture rows
+    static const bool v = [] { const char* e = std::getenv("STRATA_PS5_LM_IMAGE_SELFTEST"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+
 bool lm_even_env() {   // even super-chunks (STRATA_PREFILL_LM_EVEN=0: the largest that fits, then the rest)
     static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_LM_EVEN"); return !(e && e[0] == '0'); }();
     return v;
@@ -12116,6 +12136,11 @@ void Prefill::lm_release() {
     }
     m.lm.dev = nullptr;
     m.lm.dev_borrowed = false;
+    if (m.lm.bdq) {   // PS5 STRATA_PS5_EXPERT_BATCH
+        if (!m.lm.dev) cudaStreamSynchronize(m.cs);
+        cudaFree(m.lm.bdq);
+        m.lm.bdq = nullptr;
+    }
     m.lm.mixed = m.lm.acc = m.lm.inj = m.lm.R = m.lm.w = m.lm.R2 = nullptr;
     m.lm.mixed_h = nullptr;
     m.lm.xa = nullptr;
@@ -12155,7 +12180,11 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
         why = "a layer split whose PLE layer is not in the first stage";
         return 0;
     }
-    if (embd_rows != nullptr && (split || has_img)) { why = "an image prompt"; return 0; }
+    if (embd_rows != nullptr && (split || has_img)) {   // picture rows: lm_run reads them at layer 0 (STRATA_PS5_LM_IMAGE=1), for one prompt on one stage only
+        if (!lm_image_env()) { why = "an image prompt"; return 0; }
+        if (lm_force_) { why = "an image prompt in a multi-prompt read"; return 0; }
+        if (split) { why = "an image prompt on a layer split"; return 0; }
+    }
     // features of run_impl this walk does not carry: KVA's approximate late layers (a prompt that wants them takes the chunk-major path, which has it).
     // The DFlash2 drafter's prompt taps it carries for one stage and one prompt (DF-08: lm_run taps a layer's completed output when the next layer starts)
     if (!tap_layers_.empty() && (split || !on_taps || tap_cap_ <= 0)) { why = "the DFlash2 drafter's prompt taps on a layer split"; return 0; }
@@ -13339,6 +13368,49 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const auto t_start = Clock::now();
     const cudaStream_t cs = (cudaStream_t) m.cs;
     Impl::LmBufs& lb = m.lm;
+    // picture rows (STRATA_PS5_LM_IMAGE): lm_prepare admits them for one prompt on one stage only; refused here too
+    const bool lm_split = stage_lb_ != 0 || stage_le_ != g.n_layers || next_ != nullptr;
+    bool lm_pictures = false;   // a picture row inside this read (rows cached before it do not count: run() admits those)
+    for (int64_t i = 0; embd_rows != nullptr && !multi && i < n && !lm_pictures; ++i) lm_pictures = embd_rows[pos0 + i] != nullptr;
+    if (lm_pictures && (lm_split || !lm_image_env())) {
+        err = "prefill: the layer-major walk takes picture rows only for one prompt on one stage, with STRATA_PS5_LM_IMAGE=1";
+        return false;
+    }
+    // restores the caller's embd_rows on every return (the self-test below may set them for this read)
+    const float* const* const embd_saved = embd_rows;
+    struct EmbdRestore {
+        const float* const** slot;
+        const float* const* saved;
+        ~EmbdRestore() { *slot = saved; }
+    } embd_restore{&embd_rows, embd_saved};
+    // STRATA_PS5_LM_IMAGE_SELFTEST=1 (test only): the rows of the text tokens n/3 .. n/3+599 come from the engine's own embedding
+    // (core::embed_row, read back to the host) and are read as picture rows; the result must be bit for bit the same
+    std::vector<float> st_rows;
+    std::vector<const float*> st_ptrs;
+    if (embd_rows == nullptr && lm_image_selftest_env() && lm_image_env() && !multi && !lm_split && n >= 3) {
+        const int64_t a = n / 3, cnt = std::min<int64_t>(600, n - a);
+        float* dev = nullptr;
+        if (cudaMalloc((void**) &dev, (size_t) N * sizeof(float)) != cudaSuccess) {
+            err = "prefill: the self-test's row buffer could not be allocated";
+            return false;
+        }
+        st_rows.resize((size_t) (cnt * N));
+        bool ok = true;
+        for (int64_t i = 0; ok && i < cnt; ++i)
+            ok = core::embed_row(*m.wt, g, segs[0].tokens[a + i], dev, cs, err) &&
+                 cudaMemcpyAsync(st_rows.data() + (size_t) (i * N), dev, (size_t) N * sizeof(float), cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
+                 cudaStreamSynchronize(cs) == cudaSuccess;
+        cudaFree(dev);
+        if (!ok) {
+            if (err.empty()) err = "prefill: the self-test's rows could not be read";
+            return false;
+        }
+        st_ptrs.assign((size_t) (pos0 + n), nullptr);   // indexed by absolute position, as the vision path is
+        for (int64_t i = 0; i < cnt; ++i) st_ptrs[(size_t) (pos0 + a + i)] = st_rows.data() + (size_t) (i * N);
+        embd_rows = st_ptrs.data();
+        std::fprintf(stderr, "strata PS5 LM_IMAGE selftest: text tokens [%lld, %lld) of %lld read as picture rows\n",
+                     (long long) a, (long long) (a + cnt), (long long) n);
+    }
     const int64_t L = g.n_layers;
     // a layer split's stage (2026-10-24): its layers [LB, LE); a later stage's rows arrive in R_host, written by the
     // stage before it, and a stage before the last writes its final rows into the next stage's R_host, then runs
@@ -13664,13 +13736,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 ents.push_back({e, r, (int32_t) std::min<int64_t>(G, off[(size_t) e] + cnt[(size_t) e] - r)});
         struct Grp { size_t j0, j1; int32_t r0, nr, maxr; int64_t b_at, u_at, uo_at, nu; };
         std::vector<Grp> grps;
+        // PS5 STRATA_PS5_EXPERT_BATCH=N: an FP16 layer's groups hold N experts (their products run grouped, at the group's end)
+        const int bat_n = fp16_l ? strata::prefill::ps5_expert_batch() : 0;
+        const size_t grp_cap = bat_n > 0 ? (size_t) bat_n : (size_t) max_grp_exps;
         for (size_t j = 0; j < ents.size();) {
             Grp gp{};
             gp.j0 = j;
             gp.r0 = ents[j].r0;
             int32_t nr = 0, maxr = 0;
             int n_staged = 0;
-            while (j < ents.size() && j - gp.j0 < (size_t) max_grp_exps && nr + ents[j].nr <= G) {
+            while (j < ents.size() && j - gp.j0 < grp_cap && nr + ents[j].nr <= G) {
                 const bool is_stg = !resident(ents[j].e);
                 if (is_stg && n_staged >= max_grp_staged) break;
                 nr += ents[j].nr;
@@ -13800,6 +13875,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             strata::kernels::q4s_prefill_prep_x(lb.xr, (int) Sn, (int) N, cs);
         }
 #endif
+        int bslot = -1, bat_k = 0;   // PS5 STRATA_PS5_EXPERT_BATCH: the batch ring's slot of the current expert, entries in the open group
+        const uint16_t* bat_xgu[16] = {};
+        const uint16_t* bat_wgu[16] = {};
+        float* bat_ygu[16] = {};
+        const uint16_t* bat_xd[16] = {};
+        const uint16_t* bat_wd[16] = {};
+        float* bat_yd[16] = {};
+        int bat_rows[16] = {};
         // fused: the open group's expert pointers and the staged slots its launch gives back; the super-chunk's rows to int8 once per layer
         const uint8_t* fz_blob[MMQ_GROUP] = {};
         int fz_rel[MMQ_GROUP] = {};
@@ -13913,18 +13996,39 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
             if (fp16_l) {
                 pt.mark(kPfDequant, cs);
+                // PS5 STRATA_PS5_EXPERT_BATCH: each expert of the group dequantized into its own slot of a ring of
+                // bat_n + 1 (a group's first entry may continue the previous group's expert), its products at the group's end
+                const size_t bdq_per = (size_t) kFF2 * N + (size_t) N * kFF;
+                if (bat_n > 0 && lb.bdq == nullptr && j == 0 &&
+                    cudaMalloc((void**) &lb.bdq, (size_t) (bat_n + 1) * bdq_per * sizeof(uint16_t)) != cudaSuccess) {
+                    cudaGetLastError();
+                    lb.bdq = nullptr;   // no room: the per-expert products, as before
+                }
+                // (STRATA_PS5_EXPERT_BATCH_REF=1, a check: the same groups, each expert's products on their own - the same bits)
+                static const bool bat_ref = [] { const char* v = std::getenv("STRATA_PS5_EXPERT_BATCH_REF"); return v && v[0] == '1'; }();
+                const bool batched = bat_n > 0 && lb.bdq != nullptr && !bat_ref;
                 if (j == 0 || ents[j - 1].e != e) {   // the expert's FP16 matrices, once (run_impl's dequant)
-                    dq = (dq + 1) % DQ;
+                    uint16_t* gu_dst;
+                    uint16_t* d_dst;
+                    if (batched) {
+                        bslot = (bslot + 1) % (bat_n + 1);
+                        gu_dst = lb.bdq + (size_t) bslot * bdq_per;
+                        d_dst = gu_dst + (size_t) kFF2 * N;
+                    } else {
+                        dq = (dq + 1) % DQ;
+                        gu_dst = m.dq_gu[dq];
+                        d_dst = m.dq_d[dq];
+                    }
                     if (lay.native) {
                         const auto& f = lay.fmt[(size_t) l];
                         constexpr int kNvfp4 = (int) strata::quant::Type::NVFP4;
                         strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
-                                                           m.dq_gu[dq], cs,
+                                                           gu_dst, cs,
                                                            (f.gu_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) : nullptr);
-                        strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[dq], cs,
+                        strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, d_dst, cs,
                                                         (f.d_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) + 2 : nullptr);
                     } else {
-                        blob_dequant_f16(blob_dev, m.dq_gu[dq], m.dq_d[dq], cs);
+                        blob_dequant_f16(blob_dev, gu_dst, d_dst, cs);
                     }
                     if (stage_of[u] >= 0) {   // the blob is read by the dequant: its ring slot is free
                         cudaEventRecord(m.used[stage_of[u]], cs);
@@ -13934,13 +14038,39 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 }
                 // this entry's rows (group-relative offset o): FP16 inputs, gate/up, SwiGLU, down
                 const int64_t o = ents[j].r0 - gp.r0, nr = ents[j].nr;
-                gather_rows16(lb.mixed_h, d_row_tok + ents[j].r0, m.Xs + o * N, nr, N, cs);
-                pt.mark(kPfGemmGU, cs);
-                m.gemm.f16(m.Xs + o * N, m.dq_gu[dq], m.GU + o * kFF2, nr, kFF2, N);
-                swiglu_interleaved(m.GU + o * kFF2, m.Hh + o * kFF, nr, cs);
-                pt.mark(kPfGemmD, cs);
-                m.gemm.f16(m.Hh + o * kFF, m.dq_d[dq], m.Dm + o * N, nr, N, kFF);
-                if (j + 1 < gp.j1) continue;
+                if (batched) {
+                    const uint16_t* wgu = lb.bdq + (size_t) bslot * bdq_per;
+                    bat_xgu[bat_k] = m.Xs + o * N;
+                    bat_wgu[bat_k] = wgu;
+                    bat_ygu[bat_k] = m.GU + o * kFF2;
+                    bat_xd[bat_k] = m.Hh + o * kFF;
+                    bat_wd[bat_k] = wgu + (size_t) kFF2 * N;
+                    bat_yd[bat_k] = m.Dm + o * N;
+                    bat_rows[bat_k] = (int) nr;
+                    ++bat_k;
+                    if (j + 1 < gp.j1) continue;
+                    gather_rows16(lb.mixed_h, d_row_tok + gp.r0, m.Xs, gp.nr, N, cs);   // the group's rows are contiguous
+                    pt.mark(kPfGemmGU, cs);
+                    if (!strata::prefill::ps5_gemm16_grouped(bat_xgu, bat_wgu, bat_ygu, bat_rows, bat_k, kFF2, N, kFF2, cs)) {
+                        err = "prefill (layer-major): the grouped expert product (STRATA_PS5_EXPERT_BATCH) was not launched";
+                        return false;
+                    }
+                    swiglu_interleaved(m.GU, m.Hh, gp.nr, cs);
+                    pt.mark(kPfGemmD, cs);
+                    if (!strata::prefill::ps5_gemm16_grouped(bat_xd, bat_wd, bat_yd, bat_rows, bat_k, N, kFF, N, cs)) {
+                        err = "prefill (layer-major): the grouped expert product (STRATA_PS5_EXPERT_BATCH) was not launched";
+                        return false;
+                    }
+                    bat_k = 0;
+                } else {
+                    gather_rows16(lb.mixed_h, d_row_tok + ents[j].r0, m.Xs + o * N, nr, N, cs);
+                    pt.mark(kPfGemmGU, cs);
+                    m.gemm.f16(m.Xs + o * N, m.dq_gu[dq], m.GU + o * kFF2, nr, kFF2, N);
+                    swiglu_interleaved(m.GU + o * kFF2, m.Hh + o * kFF, nr, cs);
+                    pt.mark(kPfGemmD, cs);
+                    m.gemm.f16(m.Hh + o * kFF, m.dq_d[dq], m.Dm + o * N, nr, N, kFF);
+                    if (j + 1 < gp.j1) continue;
+                }
                 pt.mark(kPfCombine, cs);
                 moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0,
                                 d_u_w + gp.r0, gp.nu, lb.acc, cs);
@@ -14215,9 +14345,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||
                          (wemb->code_bits != 2 && wemb->code_bits != 4 && wemb->code_bits != 8)))
                         batched = false;
+                    // per sub-chunk: a picture row or a token outside the table takes the per-row path below (the rest of the walk is batched)
                     for (int64_t t = 0; batched && t < T; ++t) {
                         const int64_t tok = tokens[c0 + t];
-                        if (tok < 0 || (wemb && tok >= wemb->ne1)) batched = false;
+                        if ((embd_rows && embd_rows[p0 + t]) || tok < 0 || (wemb && tok >= wemb->ne1)) batched = false;
                         else m.tok_host[(size_t) t] = (int32_t) tok;
                     }
                     if (batched) {
@@ -14226,7 +14357,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             return false;
                         }
                         if (nemb) {
-                            nemb->gather_dev(m.tok_dev, T, m.emb, cs);
+                            if (nemb->staged()) {   // PS5 STRATA_PS5_EMBED_STAGED
+                                if (!nemb->gather_host(m.tok_host.data(), T, m.emb, cs)) { err = "prefill: the embedding rows could not be read"; return false; }
+                            } else {
+                                nemb->gather_dev(m.tok_dev, T, m.emb, cs);
+                            }
                         } else {
                             const auto* codes = (const uint8_t*) wemb->data;
                             const auto* scales = (const float*) (codes + wemb->codes_bytes);
@@ -14238,8 +14373,33 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                   (uint64_t) (wemb->ne0 / wemb->group_elems), m.emb, cs);
                         }
                     }
-                    for (int64_t t = 0; !batched && t < T; ++t)
-                        if (!core::embed_row(*m.wt, g, tokens[c0 + t], m.emb + t * N, cs, err)) return false;
+                    // per row: a run of consecutive picture rows goes up through a pinned slot (run_impl's #1996 path), a text row embeds
+                    for (int64_t t = 0; !batched && t < T;) {
+                        const float* row = embd_rows ? embd_rows[p0 + t] : nullptr;
+                        if (row) {
+                            const int64_t row_bytes = N * 4, run_max = std::max<int64_t>(1, (4 << 20) / row_bytes);
+                            int64_t t1 = t + 1;
+                            while (t1 < T && t1 - t < run_max && embd_rows[p0 + t1]) ++t1;
+                            void* stage = m.up_ring.acquire((size_t) ((t1 - t) * row_bytes));
+                            cudaError_t e = cudaSuccess;
+                            if (stage != nullptr) {
+                                for (int64_t r = t; r < t1; ++r)
+                                    std::memcpy((char*) stage + (size_t) ((r - t) * row_bytes), embd_rows[p0 + r], (size_t) row_bytes);
+                                e = m.up_ring.submit(m.emb + t * N, stage, (size_t) ((t1 - t) * row_bytes), cs);
+                            } else {   // no pinned RAM: row by row from the caller's memory, each waited for
+                                for (int64_t r = t; r < t1 && e == cudaSuccess; ++r)
+                                    e = core::PinnedRing::direct(m.emb + r * N, embd_rows[p0 + r], (size_t) row_bytes, cs);
+                            }
+                            if (e != cudaSuccess) {
+                                err = "prefill: the image embedding upload failed";
+                                return false;
+                            }
+                            t = t1;
+                        } else {
+                            if (!core::embed_row(*m.wt, g, tokens[c0 + t], m.emb + t * N, cs, err)) return false;
+                            ++t;
+                        }
+                    }
                     gr_broadcast(m.emb, m.R, T, cs);
                     if (ple_on && !ple_next.valid())
                         ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, gi, b = ple_buf] {
@@ -14636,6 +14796,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                                         m.Qf, m.attn_h, ZV, T, cs, &qsa_o_bf16);
                         if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                             m.attn, T, cs)))
+#if defined(STRATA_USE_HIP)   // PS5 STRATA_PS5_PATTN, as run_impl: the same bits; a refusal runs the loop
+                            if (!(strata::kernels::pattn_mode() != 0 &&
+                                  strata::kernels::qsa_pattn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch,
+                                                                   (uint64_t) m.attn_batch *
+                                                                       strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s),
+                                                                   m.attn, T, cs)))
+#endif
                             for (int64_t q0 = 0; q0 < T; q0 += m.attn_batch) {
                                 const int64_t nb = std::min(m.attn_batch, T - q0);
                                 strata::kernels::qsa_decode_attn_batch(m.q + q0 * kQW, pools, m.sel_ids + q0 * m.cap,
@@ -15119,6 +15286,12 @@ bool Prefill::reserve_uploads(int64_t T) {
 }
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, bool allow_cached_images) {
+    // PS5 STRATA_PS5_STAGE_GROW: RAM back for the prompt, and no growing until it is read
+    struct Ps5Prompt {
+        core::ExpertSource* s;
+        ~Ps5Prompt() { if (s != nullptr) s->ps5_prompt_end(); }
+    } ps5_prompt{impl_ ? impl_->src : nullptr};
+    if (ps5_prompt.s != nullptr) ps5_prompt.s->ps5_prompt_begin(n);
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     (void) strata::kernels::qsa_two_pass_on();   // HIP: a set STRATA_SELECT_TWO_PASS says once it is not used
 #endif

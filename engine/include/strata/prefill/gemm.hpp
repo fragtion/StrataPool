@@ -21,6 +21,12 @@ void gemm_set_f16_range(bool on);
 bool gemm_f16_range_read(float max_abs[2], unsigned long long over[2], bool reset);
 
 
+/// PS5 (STRATA_PS5_EXPERT_BATCH, HIP gfx1013): the layer-major FP16 experts' group size (0: off) and their grouped product:
+/// for i < n, y[i][rows[i], N] = x[i][rows[i], K] . w[i][N, K]^T (FP16 operands, FP32 out, row stride ldy).  false: not run.
+int ps5_expert_batch();
+bool ps5_gemm16_grouped(const uint16_t* const* x, const uint16_t* const* w, float* const* y, const int* rows, int n, int64_t N,
+                        int64_t K, int64_t ldy, void* stream);
+
 class Gemm {
 public:
     Gemm() = default;

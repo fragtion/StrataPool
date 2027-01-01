@@ -184,6 +184,16 @@ static_assert(sizeof(Q50Block) == 22 && alignof(Q50Block) == 2 &&
 static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Block, qs) == 2);
 static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
 
+// Q6_K's x - 32 per byte for codes x in [0, 63] (nothing saturates, so it is __vsubss4(x, 0x20202020) exactly).  RDNA1
+// (software __vsubss4, ~8 instructions): (x + 0x60) ^ 0x80 per byte, no carry between bytes - 2 instructions.
+__device__ __forceinline__ int q6_sub32(int x) {
+#if defined(__gfx1010__) || defined(__gfx1012__) || defined(__gfx1013__)
+    return (int) (((uint32_t) x + 0x60606060u) ^ 0x80808080u);
+#else
+    return __vsubss4(x, 0x20202020);
+#endif
+}
+
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
@@ -1584,7 +1594,7 @@ template<> struct B6X<Q6KTraits> {
         for (int i = 0; i < 2; ++i) {
             const int vil = (w.vl >> (4 * i)) & 0x0f0f0f0f;
             const int vih = ((w.vh >> (4 * i)) << 4) & 0x30303030;
-            const int vi = __vsubss4(vil | vih, 0x20202020);
+            const int vi = q6_sub32(vil | vih);
             sumf += x.d8[i] * (STRATA_DP4A(vi, x.u[i], 0) * w.sc[i]);
         }
         return w.d * sumf;
@@ -2028,10 +2038,78 @@ bool q8_v70_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* 
     return true;
 }
 #endif
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+// ---- PS5 (gfx1013, STRATA_PS5_MMVQ_WAVE=1): the exact multi-column layout with one wavefront per row.  A row's 128
+// threads (WARPS warps of WARP lanes) become WARPS "virtual warps" of the same lane: lane L computes the partial sums of
+// threads L, L + 32, L + 64 and L + 96 exactly as they would (the same kbx / kqs walk, the same F::load / F::apply and
+// the same accumulation order), adds them in the order the LDS stage does (warp 0 + warp 1 + warp 2 + warp 3) and
+// ends with the same butterfly (warp_sum: every lane holds the same bits, so lane 0 writes).  No LDS, no barrier, four
+// rows a block: bitwise native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS> for every ROWS.
+template<typename F, int NCOLS>
+__launch_bounds__(128)
+__global__ void ps5_mmvq_wave_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                     float* __restrict__ y, int n_in, int n_out) {
+    const int lane = int(threadIdx.x) & (WARP - 1);
+    const int row = int(blockIdx.x) * 4 + (int(threadIdx.x) / WARP);
+    if (row >= n_out) return;
+    constexpr int BPI = F::BPI;
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    const typename F::Block* wr = w + std::size_t(row) * blocks_per_row;
+    float tmp[WARPS][NCOLS];
+#pragma unroll
+    for (int v = 0; v < WARPS; ++v)
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) tmp[v][j] = 0.0f;
+#pragma unroll
+    for (int v = 0; v < WARPS; ++v) {
+        const int tid = WARP * v + lane;
+        const int kqs = F::kqs(tid);
+        for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += BPI) {
+            const int kby = kbx * F::KBY;
+            const typename F::W wv = F::load(wr + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) tmp[v][j] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        float t = tmp[0][j];
+#pragma unroll
+        for (int v = 1; v < WARPS; ++v) t += tmp[v][j];
+        t = warp_sum(t);
+        if (lane == 0) y[std::size_t(j) * n_out + row] = t;
+    }
+}
+static bool ps5_mmvq_wave_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PS5_MMVQ_WAVE"); return v != nullptr && (v[0] == '1' || v[0] == '2'); }();
+    return on;
+}
+// STRATA_PS5_MMVQ_WAVE=2: the single-column calls too (the single-column kernels reduce in the multi-column layout's order:
+// "every column of a multi-column pass is bitwise the single-column result")
+static bool ps5_mmvq_wave1_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PS5_MMVQ_WAVE"); return v != nullptr && v[0] == '2'; }();
+    return on;
+}
+template<typename F>
+static bool ps5_wave_single(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, void* stream) {
+    if (!ps5_mmvq_wave1_on() || !g_multi_exact) return false;
+    ps5_mmvq_wave_kernel<F, 1><<<unsigned((n_out + 3) / 4), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const typename F::Block*>(weights), static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out);
+    return true;
+}
+#endif
+
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (ps5_mmvq_wave_on() && g_multi_exact) {   // PS5: bitwise the exact layout below
+        ps5_mmvq_wave_kernel<F, NCOLS><<<unsigned((n_out + 3) / 4), 128, 0, s>>>(w, x, y, n_in, n_out);
+        return;
+    }
+#endif
     if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_B6_MMVQ_ROWS
 #if !defined(__HIPCC__)
     if (q8_v70_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_V70
@@ -3632,11 +3710,18 @@ int il_pf_for(int type, int ncols, int n_out, int* rows) {
     *rows = t & 15;
     return t >> 4;
 }
+// PS5 (STRATA_PS5_SLIM): the interleaved kernels are not compiled (~500 variants, 15 MiB of code held twice in RAM);
+// il_arch_ok() is false there, so every caller takes native_mmvq, whose output is the same.
+#if defined(STRATA_PS5_SLIM)
+constexpr bool kIlBuilt = false;
+#else
+constexpr bool kIlBuilt = true;
+#endif
 // one (type, columns, rows) launch: today's kernel, or the variant il_pf_for names for a type that has them
 template <typename I, int NC, int R, int NOUT = NC>
 void launch_il_one(unsigned blocks, const typename I::F::Block* w, const int* xq, const float* xd, float* y, int n_in, int n_out,
                    cudaStream_t s, int pf) {
-    if constexpr (I::HAS_PF && NOUT == NC) {
+    if constexpr (kIlBuilt && I::HAS_PF && NOUT == NC) {
         switch (pf) {
         case 6: native_mmvq_il_pf_kernel<I, NC, R, 0, 4, false><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
         case 2: native_mmvq_il_pf_kernel<I, NC, R, 2, 4, true><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
@@ -3646,7 +3731,10 @@ void launch_il_one(unsigned blocks, const typename I::F::Block* w, const int* xq
         default: break;
         }
     }
-    native_mmvq_il_kernel<I, NC, R, NOUT><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out);
+    if constexpr (kIlBuilt)
+        native_mmvq_il_kernel<I, NC, R, NOUT><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out);
+    else
+        throw std::logic_error("native_mmvq_il: not compiled (STRATA_PS5_SLIM)");
 }
 
 // STRATA_IL_PAD (bit 0: IQ4_XS 5 columns as 6; default on, 0 off): bitwise, see native_mmvq_il_kernel
@@ -3894,6 +3982,8 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     if (!wave_skip) STRATA_WAVE_MMVQ(SmallTraits<Weight, Qi>)
 #else
     STRATA_WAVE_MMVQ(SmallTraits<Weight, Qi>)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (ncols == 1 && ps5_wave_single<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, stream)) { launch_check(); return; }
 #endif
     if (ncols > 1) {
         launch_multi<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -5674,6 +5764,9 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_stream(stream);
     if (rdna_kq_mmvq(13, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ(Q5KTraits)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (ncols == 1 && ps5_wave_single<Q5KTraits>(weights, x_q8_1, y, n_in, n_out, stream)) { launch_check(); return; }
+#endif
     if (ncols > 1) {
         launch_multi<Q5KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -5890,6 +5983,9 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
 #endif
     if (rdna_kq_mmvq(23, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ(IQ4XSTraits)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (ncols == 1 && ps5_wave_single<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, stream)) { launch_check(); return; }
+#endif
     if (ncols > 1) {
         launch_multi<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -5963,6 +6059,9 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_stream(stream);
     if (rdna_kq_mmvq(12, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ(Q4KTraits)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (ncols == 1 && ps5_wave_single<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, stream)) { launch_check(); return; }
+#endif
     if (ncols > 1) {
         launch_multi<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -6017,6 +6116,9 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     if (q6k_tc_exact_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6K_TC_EXACT=1|2 (0-ULP)
     if (rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ(Q6KTraits)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (ncols == 1 && ps5_wave_single<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, stream)) { launch_check(); return; }
+#endif
     if (ncols > 1) {
         launch_multi<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -7380,7 +7482,7 @@ bool il_arch_ok() {
 #if defined(__HIPCC__)
     static const bool opt = [] {
         const char* v = std::getenv("STRATA_HIP_MMVQ_IL");
-        return v != nullptr && std::atoi(v) != 0;
+        return kIlBuilt && v != nullptr && std::atoi(v) != 0;
     }();
     if (!opt) return false;
     static int ok[16] = {};

@@ -6945,6 +6945,28 @@ void iq_embed_prewarm_hip() {
     done.store(true, std::memory_order_release);
 }
 #endif
+__global__ void embed_remap_kernel(const int32_t* __restrict__ tok, const int32_t* __restrict__ map, int64_t n_vocab,
+                                   int32_t* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int32_t t = tok[i];
+    const int32_t m = t >= 0 && (int64_t) t < n_vocab ? map[t] : -1;
+    out[i] = m < 0 ? 0 : m;
+}
+__global__ void iota_i32_kernel(int32_t* out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = (int32_t) i;
+}
+void iq_embed_remap(const int32_t* tokens, const int32_t* map, int64_t n_vocab, int32_t* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    embed_remap_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(tokens, map, n_vocab, out, n);
+    check("iq_embed_remap");
+}
+void iq_iota_i32(int32_t* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    iota_i32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(out, n);
+    check("iq_iota_i32");
+}
 
 void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
                    float* out, void* stream) {
@@ -11651,6 +11673,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
                 default: break;
             }
+#if !defined(STRATA_PS5_SLIM)   // PS5: the R9700 / Strix Halo gate-up variants (36 of the fused kernel, ~13 MiB) are not compiled
         } else if (strata::core::kqp_amd_dec() && L.n_embd == 2048 &&
                    (L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 23 || L.gu_type == 42)) {
         // KQP AMD bit-exact 2-3 CTA/CU LNT=8 dual-row 16-lane sub-warp GU + 0-ULP INT8 WMMA for hot buckets (cnt >= min_cnt).
@@ -11746,6 +11769,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 22: native_gu_fused_kernel<22, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             default: break;
         }
+#endif  // !STRATA_PS5_SLIM
         } else if (strata::core::rdna23_active() || strata::core::r9700_q4_active()) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
         const bool copy16 = hip_exp_strided8_on() && L.n_embd == 2048;
@@ -12037,8 +12061,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
         } else {
         const int halo_sub512 = (strata::core::halo_q4_fast() || strata::core::r9700_q4_active() || strata::core::kqp_amd_dec()) ? 1 : 0;
+#if !defined(STRATA_PS5_SLIM)
         const bool kqp_sub8 = (strata::core::kqp_amd_dec() || strata::core::rdna23_active()) && L.n_ff == 512;
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#else
+        constexpr bool kqp_sub8 = false;   // PS5: the R9700 / Strix Halo down variants are not compiled
+#endif
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_PS5_SLIM)
         const int raw_min_d = strata::core::kqp_amd_wmma_moe_min();
         const int wmma_min_d = raw_min_d <= 1 ? 1 : raw_min_d == 2 ? 2 : raw_min_d == 3 ? 3 : raw_min_d <= 4 ? 4 : raw_min_d <= 6 ? 6 : 8;
         const bool use_wmma_dn = strata::core::kqp_amd_wmma_moe() && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0 &&
@@ -12079,7 +12107,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             }
         } else {
 #endif
+#if !defined(STRATA_PS5_SLIM)
 #define STRATA_DOWN_LDS_PDL_S8(T) launch_pdl(native_down_lds_kernel<T, 256, false, false, false, LDS_NT, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr)
+#else
+#define STRATA_DOWN_LDS_PDL_S8(T) STRATA_DOWN_LDS_PDL(T)   // (never taken: kqp_sub8 is false)
+#endif
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
         // iq_sub64_on: the IQ down types' 16-call rows (FF 512) as 8-lane rows (NV16_SUB8; the same 64-row blocks)
         const bool sub64 = iq_sub64_d(L);
@@ -12161,7 +12193,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         }
 #undef STRATA_DOWN_LDS_IQ
 #undef STRATA_DOWN_LDS_PDL_S8
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_PS5_SLIM)
         }
 #endif
         }

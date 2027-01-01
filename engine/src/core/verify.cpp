@@ -2905,7 +2905,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             copy_from_mapped(R_mprev_, hin + (size_t) T * HB, (int64_t) T * HC * N, cs);
 #endif
     } else if (const NativeEmbed* ne = native_embed()) {       // plan v0.3 P6: the GGUF-form table
-        ne->gather_dev(tok_, T, emb_, cs);
+        if (ne->staged() && !batch_rec_) ne->gather_slot(NativeEmbed::kSlotVerify, T, emb_, cs);   // PS5: rows staged with the tokens
+        else ne->gather_dev(tok_, T, emb_, cs);
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
     } else {
         const WeightRef* w = wt.find("token_embd.weight");
@@ -2989,7 +2990,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (l == 1 && ple_on) {
 #endif
             if (grp == 0) {
-                if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
+                // The host collects the window's PLE rows (reads from the drive) while it serves layer 0 and then raises flag 1.  A
+                // layer 0 with the host's plan has waited for that flag before this copy.  STRATA_VERIFY_DEVICE_PLAN's layer 0 has
+                // NOT when its routed experts were all resident (wait_flag_ge_or, copy_or_zero_from_mapped go on by the device's
+                // plan): the GPU then took the rows of the window before - the PREVIOUS tokens' n-gram values - whenever the drive
+                // was slower than layer 0, and the conversation's state stayed wrong from there on.  Seen on the PS5 as other
+                // logits for the same prompt and the same forced answer in 9 of 29 requests.  STRATA_PLE_FENCE=0: without the wait
+                // (the A/B).  (peer_autonomous_ collects the rows before the launch and never raises the flag.)
+                static const bool ple_fence = [] { const char* v = std::getenv("STRATA_PLE_FENCE"); return v == nullptr || v[0] != '0'; }();
+                if (ar_on() || (ple_fence && device_plan_ && !peer_autonomous_)) wait_flag_ge(m_flag_, 1, cs);
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
                 if (!batch_rec_ && !self_commit) copy_from_mapped(hist_snap_ + (size_t) max_t_ * HS, ss.ple.hist, HS, cs);   // drop_window
             }
@@ -5888,7 +5897,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 21, grp);
                 // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
                 // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-                grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
+                // PS5 (STRATA_PS5_PCIE_FULL=1): a block row per possible group, as the VRAM call - then the AMD layout of
+                // STRATA_EXP_MODE runs it too (native_expert_grouped keeps the CUDA layout for a striding call); bitwise the same
+                static const bool ps5_pcie_full = [] { const char* v = std::getenv("STRATA_PS5_PCIE_FULL"); return v != nullptr && v[0] == '1'; }();
+                grouped(p_ptr2, p_start2, p_counts + 2, ps5_pcie_full ? 0 : kPcieGroupRows, hit_out, false);
                 stamp(l, 22, grp);
             };
             if (pcie_fetch_ov) {
@@ -7122,6 +7134,11 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     const QsaShapes s = shapes_of(g);
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
+    // PS5 (STRATA_PS5_EMBED_STAGED): the window's embedding rows beside its token ids (the graph gathers them by row)
+    if (const NativeEmbed* ne = native_embed(); ne != nullptr && ne->staged() && !ne->stage_slot(NativeEmbed::kSlotVerify, tokens, T)) {
+        std::fprintf(stderr, "strata PS5: the verify window's embedding rows could not be staged (%d tokens)\n", T);
+        std::abort();
+    }
     if (active_tree16_ != nullptr) {
         strata::spec::pack_tree16_dfs_ops(active_tree16_->parent, T, h_tree_parent_ + kTreeCap);
         for (int t = 0; t < T; ++t) {
@@ -7943,6 +7960,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
         if (k == 0 && do_ple && !dev_pcie_run && !layer_ar_ple) {
             const Clock::time_point tp = Clock::now();
+            // STRATA_TEST_PLE_DELAY_US=<us> (test only, off by default): a slow drive, so a missing wait for these rows shows every time
+            static const int ple_delay = [] { const char* v = std::getenv("STRATA_TEST_PLE_DELAY_US"); return v != nullptr ? std::max(0, std::atoi(v)) : 0; }();
+            if (ple_delay > 0) std::this_thread::sleep_for(std::chrono::microseconds(ple_delay));
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
@@ -8572,6 +8592,18 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
                               [&](int32_t a, int32_t b) { return row[a] > row[b]; });
             for (int j = 0; j < topk; ++j)
                 std::fprintf(out, "\t%d:%.6f", order[(size_t) j], (double) row[order[(size_t) j]] - lse);
+        }
+        // PS5 STRATA_LOGPOS_HASH=1 (measurement only): an FNV-1a hash of the row's every logit bit pattern, last column - two
+        // builds agree on it only when every one of the n_vocab logits is bitwise the same
+        static const bool logpos_hash = [] { const char* v = std::getenv("STRATA_LOGPOS_HASH"); return v != nullptr && v[0] == '1'; }();
+        if (logpos_hash) {
+            uint64_t hh = 1469598103934665603ull;
+            for (int64_t v = 0; v < n_vocab_; ++v) {
+                uint32_t u;
+                std::memcpy(&u, row + v, 4);
+                hh = (hh ^ (uint64_t) u) * 1099511628211ull;
+            }
+            std::fprintf(out, "\th:%016llx", (unsigned long long) hh);
         }
         std::fprintf(out, "\n");
     }

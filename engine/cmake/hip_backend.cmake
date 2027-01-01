@@ -12,7 +12,7 @@ endif()
 # same wave32 / 64 KiB LDS / sudot4 family as gfx1100, on a unified-memory APU; experimental.
 set(_strata_hip_validated gfx1100 gfx1103 gfx1151 gfx1201)
 set(_strata_hip_community gfx1101 gfx1150 gfx1200)
-set(_strata_hip_unvalidated gfx1010 gfx1011 gfx1012 gfx1102 gfx1030 gfx1031 gfx1032 gfx1034 gfx1152 gfx1153 gfx1170 gfx1171 gfx1172 gfx1250)   # gfx1103: Radeon 780M iGPU; gfx1150: Strix Point 890M/880M; gfx1151: Strix Halo; gfx1152: Krackan, Radeon 860M / 840M (#1625); ROCm 10.2 adds gfx1153 (Ryzen AI 400), gfx1170/1171/1172 (RDNA3.5+/Medusa), and gfx1250 (wave32/matrix preview)
+set(_strata_hip_unvalidated gfx1010 gfx1011 gfx1012 gfx1013 gfx1102 gfx1030 gfx1031 gfx1032 gfx1034 gfx1152 gfx1153 gfx1170 gfx1171 gfx1172 gfx1250)   # gfx1103: Radeon 780M iGPU; gfx1150: Strix Point 890M/880M; gfx1151: Strix Halo; gfx1152: Krackan, Radeon 860M / 840M (#1625); ROCm 10.2 adds gfx1153 (Ryzen AI 400), gfx1170/1171/1172 (RDNA3.5+/Medusa), and gfx1250 (wave32/matrix preview)
 # CMake hands HIP a ';' list, but a -DCMAKE_HIP_ARCHITECTURES typed by hand (or ROCm's own Windows tooling) may use
 # spaces, which foreach(IN LISTS) would otherwise treat as one element.
 string(REPLACE " " ";" _strata_hip_norm "${CMAKE_HIP_ARCHITECTURES}")
@@ -163,6 +163,15 @@ endif()
 if("gfx1150" IN_LIST STRATA_HIP_ARCH_LIST)
   target_compile_definitions(strata_hip_runtime INTERFACE STRATA_HIP_GFX1150=1)
   message(STATUS "Strata: gfx1150 (Strix Point) host paths compiled in (STRATA_HIP_GFX1150)")
+endif()
+# PS5 (gfx1013 only): leave out the kernel variants this chip never launches - the interleaved MMVQ family (its prefetch
+# variants are picked for sm_120 cards) and the R9700 / Strix Halo variants of the grouped experts.  ROCm keeps every
+# loaded code object twice in RAM (the GPU's copy and the loader's), and that RAM is the expert cache's here.
+option(STRATA_PS5_SLIM "gfx1013-only builds: leave out the kernel variants the PS5 never launches (default ON)" ON)
+if(STRATA_PS5_SLIM AND "${STRATA_HIP_ARCH_LIST}" STREQUAL "gfx1013")
+  set_property(SOURCE src/kernels/cuda/native_mmvq.cu src/kernels/cuda/iq_kernels.cu
+    APPEND PROPERTY COMPILE_DEFINITIONS STRATA_PS5_SLIM=1)
+  message(STATUS "Strata: PS5 slim kernels ON (STRATA_PS5_SLIM)")
 endif()
 target_link_libraries(strata_hip_runtime INTERFACE hip::host)
 # The shim renames the CUDA runtime to HIP, force-included into every host and device source. On Windows the host
