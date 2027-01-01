@@ -964,6 +964,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
                 if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                         return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
                     })) return false;
+                if (!flush_hip_batch(hip_batch, error)) return false;
                 if (!sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
             }
         }
@@ -975,8 +976,8 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
-        if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
         if (!flush_hip_batch(hip_batch, error)) return false;
+        if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
         sync_ring_positions(st, upto, upto);
         return refresh_residency(st, g, upto, error);
     }
@@ -993,8 +994,8 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
-        if (src[4]->size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
         if (!flush_hip_batch(hip_batch, error)) return false;
+        if (src[4]->size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
         sync_ring_positions(st, upto, upto);
         return refresh_residency(st, g, upto, error);
     }
@@ -1009,8 +1010,8 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
-    if (src[4]->size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
     if (!flush_hip_batch(hip_batch, error)) return false;
+    if (src[4]->size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
     sync_ring_positions(st, upto, upto);
     return refresh_residency(st, g, upto, error);
 }
@@ -1064,6 +1065,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
                 if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
                         return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
                     })) return false;
+                if (!flush_hip_batch(hip_batch, error)) return false;
                 if (!sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
             }
         }
@@ -1075,8 +1077,8 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
-        if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
         if (!flush_hip_batch(hip_batch, error)) return false;
+        if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
         sync_ring_positions(st, captured, upto);
         return refresh_residency(st, g, upto, error);
     }
@@ -1093,8 +1095,8 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
-        if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
         if (!flush_hip_batch(hip_batch, error)) return false;
+        if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
         sync_ring_positions(st, captured, upto);
         return refresh_residency(st, g, upto, error);
     }
@@ -1109,8 +1111,8 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
-    if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
     if (!flush_hip_batch(hip_batch, error)) return false;
+    if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
     sync_ring_positions(st, captured, upto);
     return refresh_residency(st, g, upto, error);
 }
