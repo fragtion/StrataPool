@@ -3249,7 +3249,7 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
             if (said++ < 3) std::fprintf(stderr, "strata PS5 grower: activated (pool %zu, thread %s, quit %d)\n", stage_buf_.size(), start ? "started" : "running", (int) ps5_grow_quit_);
         }
         if (!ps5_grow_free_.empty()) {
-            if (ps5_stage_base_ == 0) ps5_stage_base_ = stage_buf_.size();
+            if (ps5_stage_base_ == 0) ps5_stage_base_ = std::max<size_t>(stage_buf_.size(), 256);   // (a pool worker starts with a few buffers: a prompt would keep only those)
             v = stage_buf_.size();
             ps5_grow_reg = true;
         }
