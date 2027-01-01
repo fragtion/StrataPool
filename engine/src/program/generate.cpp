@@ -26453,6 +26453,15 @@ int main(int argc, char** argv) {
         // does for one participant, and its VRAM tier follows the conversation (adapt) on its own layers.
         if (pool_worker) {
             PfPart* wp = pf_parts.empty() ? nullptr : &pf_parts[0];
+            // Lazy host K/V (STRATA_KV_HOST_LAZY=1): this PC's host copies are pinned in steps, so pin through `cells` before
+            // anything writes there (the serve loop does the same before its own windows and prompts).
+            auto w_kv_room = [&](int64_t cells, std::string& e) -> bool {
+                if (!strata::core::qsa_kv_host_lazy() || cells + 64 <= strata::core::qsa_kv_host_pinned_cells() ||
+                    strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, cells + 64)))
+                    return true;
+                e = "the K/V cannot grow: no pinned RAM is left on this worker";
+                return false;
+            };
             auto w_refill = [&](std::string& e) -> bool {
                 if (wp == nullptr || wp->lent.empty()) return true;
                 for (const auto& [i, slot] : wp->lent) {
@@ -26639,6 +26648,7 @@ int main(int argc, char** argv) {
                         }
                         strata::pool::decode_rows(pool_wire, u.here(), (size_t) T * (size_t) HB, pool_hand_in);
                         if (!w_refill(e)) { fail("refilling a lent slot: " + e); fatal = true; break; }
+                        if (!w_kv_room(pos0 + T, e)) { fail(e); fatal = true; break; }
                         // (timed from here: the refill after a prompt is the prompt's cost, not this window's)
                         const auto tv = Clock::now();
                         apply_pending(false);
@@ -26675,6 +26685,7 @@ int main(int argc, char** argv) {
                         strata::pool::decode_rows(pool_wire, u.here(), (size_t) S * (size_t) HB,
                                                   pool_hand_in + (size_t) base * (size_t) HB);
                         if (!w_refill(e)) { fail("refilling a lent slot: " + e); fatal = true; break; }
+                        if (!w_kv_room(*std::max_element(poss, poss + S) + 1, e)) { fail(e); fatal = true; break; }
                         const auto tv = Clock::now();
                         apply_pending(false);
                         drive.d.layers = 0;
@@ -26723,6 +26734,7 @@ int main(int argc, char** argv) {
                         }
                         strata::pool::decode_rows(pool_wire, u.here(), (size_t) S * (size_t) HB, pool_hand_in);
                         if (!w_refill(e)) { fail("refilling a lent slot: " + e); fatal = true; break; }
+                        if (!w_kv_room(*std::max_element(poss, poss + S) + 1, e)) { fail(e); fatal = true; break; }
                         const auto tv = Clock::now();
                         apply_pending(false);
                         drive.d.layers = 0;
@@ -26767,6 +26779,7 @@ int main(int argc, char** argv) {
                         int64_t n = 0;
                         if (!u.get(b) || !u.get(n) || !u.get(p2) || !u.get(p1)) { fail("a malformed slot copy"); fatal = true; break; }
                         if (!w_refill(e)) { fail("refilling a lent slot: " + e); fatal = true; break; }
+                        if (!w_kv_room(n, e)) { fail(e); fatal = true; break; }
                         if (!w_slot_copy(t == strata::pool::Msg::SlotLoad, b, n, p2, p1, e)) {
                             fail("slot " + std::to_string(b) + ": " + e);
                             fatal = true;
@@ -26810,6 +26823,7 @@ int main(int argc, char** argv) {
                         });
                         apply_pending(true);
                         if (!w_lend(std::max<int64_t>(segment, T), e)) { fail("lending the prompt path its slots: " + e); fatal = true; break; }
+                        if (!w_kv_room(p0 + T, e)) { fail(e); fatal = true; break; }
                         sp.set_hand_in(w_rows_in);
                         w_pf_T = 0;
                         w_pf_p0 = p0;
@@ -26935,6 +26949,7 @@ int main(int argc, char** argv) {
                             fail("a parked conversation does not fit this session: " + pe);
                             continue;
                         }
+                        if (!w_kv_room((int64_t) it->second.live.ids.size(), pe)) { fail(pe); continue; }   // (nothing written yet)
                         if (strata::core::conversation_snapshot_restore(it->second, ss, g, nullptr, pe) !=
                                 strata::core::ConversationRestore::restored ||
                             cudaDeviceSynchronize() != cudaSuccess) {
@@ -26957,6 +26972,7 @@ int main(int argc, char** argv) {
                             continue;
                         }
                         std::string pe;
+                        if (!w_kv_room(n, pe)) { fail(pe); continue; }
                         const auto rr = strata::core::conversation_snapshot_restore_prefix(it->second, n, ss, g, nullptr, pe);
                         if (rr == strata::core::ConversationRestore::invalid) { fail("borrowing: " + pe); continue; }
                         if (rr != strata::core::ConversationRestore::restored || cudaDeviceSynchronize() != cudaSuccess) {
