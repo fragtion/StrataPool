@@ -80,7 +80,9 @@
 #include <mach/mach.h>   // host_statistics64: the available memory
 #endif
 #include <sys/mman.h>
-#include <malloc.h>
+#if defined(__GLIBC__)
+#include <malloc.h>   // PS5: malloc_trim
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -142,7 +144,10 @@ static cudaError_t ps5_host_alloc(void** p, size_t bytes, bool nc) {
     return cudaHostAlloc(p, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
 }
 #if defined(__x86_64__) || defined(_M_X64)
-__attribute__((target("clflushopt"))) static void ps5_flush_cpu(const void* p, size_t n) {
+#if !defined(_MSC_VER)
+__attribute__((target("clflushopt")))
+#endif
+static void ps5_flush_cpu(const void* p, size_t n) {
     if (p == nullptr || n == 0) return;
     const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 63, b = (uintptr_t) p + n;
     for (uintptr_t x = a; x < b; x += 64) _mm_clflushopt((void*) x);
@@ -189,6 +194,23 @@ struct Ps5PlanStats {
     }
 };
 static Ps5PlanStats g_ps5_plan;
+// PS5: fresh anonymous pages / back to the system (the switches that use them are for Linux; elsewhere nothing is mapped)
+static void* ps5_map_pages(size_t n) {
+#if !defined(_WIN32)
+    void* q = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return q == MAP_FAILED ? nullptr : q;
+#else
+    (void) n;
+    return nullptr;
+#endif
+}
+static void ps5_unmap_pages(void* p, size_t n) {
+#if !defined(_WIN32)
+    (void) munmap(p, n);
+#else
+    (void) p; (void) n;
+#endif
+}
 static void ps5_copy_nt(uint8_t* dst, const uint8_t* src, size_t n) {
 #if defined(__x86_64__) || defined(_M_X64)
     if (((uintptr_t) dst & 15) == 0) {
@@ -2674,7 +2696,7 @@ void FileExpertSource::StageBufFree::operator()(uint8_t* p) const noexcept {
     if (registered) {
         (void) cudaHostUnregister(p);
         const size_t mb = g_ps5_grow_map_bytes.load(std::memory_order_acquire);
-        if (mb > 0) (void) munmap(p, mb);
+        if (mb > 0) ps5_unmap_pages(p, mb);
         else std::free(p);
         (void) cudaGetLastError();
     } else if (pinned) (void) cudaFreeHost(p);
@@ -2806,6 +2828,7 @@ bool FileExpertSource::ps5_part_release(size_t i, std::string& why) {
     // unmap the part and map fresh memory at the same address: after hipHostUnregister the GPU driver still tracks the range
     // and faults its pages straight back in when they are only MADV_DONTNEED'ed (measured: the RSS was back within 2 s, also in
     // a 30-line test program); an unmapped range it lets go.  (The arena is one glibc mmap chunk; its header is in the base.)
+#if defined(__linux__)   // (parts exist on Linux only: ps5_set_parts)
     const size_t len = (size_t) (((hi - lo) + 4095) / 4096 * 4096);
     (void) munmap(p, len);
     void* m = mmap(p, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
@@ -2813,6 +2836,7 @@ bool FileExpertSource::ps5_part_release(size_t i, std::string& why) {
         std::fprintf(stderr, "strata PS5: FATAL: part %zu of the RAM tier could not be mapped again at %p (errno %d)\n", i, (void*) p, errno);
         std::abort();
     }
+#endif
     ps5_part_stash_[i] = std::move(stash);
     if (ps5_stashed_.size() != complement_offsets_.size()) ps5_stashed_.assign(complement_offsets_.size(), 0);
     for (const auto& s : ps5_part_stash_[i]) ps5_stashed_[s.first] = 1;
@@ -2901,7 +2925,9 @@ void FileExpertSource::ps5_restore_parts(uint64_t keep_after, size_t max_parts, 
     uint64_t bytes = 0;
     const auto t0 = std::chrono::steady_clock::now();
 #if defined(__linux__)
+#if defined(__GLIBC__)
     (void) malloc_trim(0);   // what glibc keeps of the engine's freed memory (a 260K prompt left ~1.3 GiB of it) goes back first
+#endif
 #endif
     {   // the parts come first (worth more per MiB than the stage pool): the pool's grown buffers go back too - but only when
         // that lets at least one part come back (a long conversation's K/V holding the RAM would otherwise cost the pool each turn)
@@ -3124,12 +3150,11 @@ void FileExpertSource::ps5_grow_worker() {
         void* q = nullptr;
         uint8_t* got = nullptr;
         g_ps5_grow_map_bytes.store((size_t) bytes, std::memory_order_release);   // (every grown buffer: mmap'd, see StageBufFree)
-        q = mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (q == MAP_FAILED) q = nullptr;
+        q = ps5_map_pages((size_t) bytes);
         if (q != nullptr) {
             std::memset(q, 0, bytes);
             if (cudaHostRegister(q, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) got = (uint8_t*) q;
-            else { (void) cudaGetLastError(); (void) munmap(q, (size_t) bytes); }
+            else { (void) cudaGetLastError(); ps5_unmap_pages(q, (size_t) bytes); }
         }
         void* gdev = nullptr;
         if (got != nullptr && (cudaHostGetDevicePointer(&gdev, got, 0) != cudaSuccess || gdev == nullptr)) { (void) cudaGetLastError(); gdev = nullptr; }
