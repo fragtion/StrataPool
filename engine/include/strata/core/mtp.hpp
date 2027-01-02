@@ -467,6 +467,7 @@ private:
     const NativeHead* head_ = nullptr;
     const float* window_R_ = nullptr;
     int max_t_ = 0;
+    int emb_slot_ = -1;   ///< PS5 STRATA_PS5_EMBED_STAGED: the staged-row slot the graph being captured gathers from (-1: device ids)
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
     int max_drafts_ = 1 << 30;
     bool hnorm_stream_ = false;

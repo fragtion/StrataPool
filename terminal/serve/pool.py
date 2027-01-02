@@ -321,7 +321,8 @@ def config_problems(cfg: dict, pc: PoolConfig) -> list[str]:
                    "version's engine with START-HERE.bat --build, or use Share requests, which works with any engine")
     if cfg.get("vision"):
         out.append("images (vision) are on: a pool runs text only for now - run setup again with images off")
-    if any(a in ("--mmap-experts", "--resident-experts", "--resident-cpu-experts") for a in args):
+    file_worker = pc.role == "worker" and str((cfg.get("env") or {}).get("STRATA_POOL_WORKER_FILE", "")).startswith("1")
+    if any(a in ("--mmap-experts", "--resident-experts", "--resident-cpu-experts") for a in args) and not file_worker:
         out.append("the low-RAM mode is on: a pool node holds only its own layers' experts instead")
     if len([g for g in str(cfg.get("gpu", "")).split(",") if g.strip()]) > 1:
         out.append("this PC is set up for several GPUs: a pool node uses one (run setup with one GPU)")

@@ -392,7 +392,9 @@ def safe_card_env(
             recs["STRATA_Q8_PACKED"] = "0"
             recs["STRATA_Q6_PACKED"] = "0"
         # 4. Linux AMD with experts in RAM: prevent driver eviction corruption (#5949, A14).
-        if not _is_retired("a14", retired) and _is_linux(platform) and streaming_experts:
+        # (not with the PS5's own memory handling: on its shared memory these pages become GPU memory the driver evicts, 40 times slower)
+        ps5 = any(str(k).startswith("STRATA_PS5_") for k in existing)
+        if not _is_retired("a14", retired) and _is_linux(platform) and streaming_experts and not ps5:
             recs["HSA_USERPTR_FOR_PAGED_MEM"] = "0"
             recs["HSA_SVM_FOR_PAGED_MEM"] = "0"
     elif backend == "sycl":

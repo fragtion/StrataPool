@@ -2777,6 +2777,155 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     }
 }
 
+#if defined(__HIPCC__)
+// PS5 (gfx1013): block_topk_wide_kernel (the HIP decode graph's top-k: its capacity is past the register kernel's reach) with the histogram
+// fold spread over 4x the threads and thread 0's serial walk of the 256 bins (up to 256 dependent LDS reads per radix pass) replaced by a
+// warp suffix scan + ballot, as block_topk_reg_kernel already does it.  Integer arithmetic only: identical ids (kernels/topk_bench.hip of
+// the PS5 port, random / tied / heavily tied scores at 8K-256K).  PS5, one query: 16K 35 -> 18 us, 64K 61 -> 39 us, 256K 121 -> 112 us.
+// STRATA_PS5_TOPK=0 keeps block_topk_wide_kernel.
+__global__ void __launch_bounds__(TK_T) block_topk_wide_ps5_kernel(const float* __restrict__ scores,
+                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                               int64_t cap, int32_t* __restrict__ ids) {
+    __shared__ int hist[TK_T / 32][256];
+    __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
+    __shared__ int s_digit, s_above;
+    __shared__ int s_fold[4][256];
+    const int64_t qi = blockIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    int32_t* out = ids + qi * cap;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    if (n_kv <= width) {
+        for (int64_t j = t; j < n_kv; j += TK_T) out[j] = (int32_t) j;
+        return;
+    }
+    const float* sc = scores + qi * max_blocks;
+    const int64_t nb = n_bid + 1;
+    const int64_t per = (nb + TK_T - 1) / TK_T;       // rows of 32 blocks per warp
+    auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
+    uint32_t prefix = 0;
+    int above = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
+        __syncwarp();
+        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+        for (int64_t b = t; b < nb; b += TK_T) {
+            const int w = weight(b);
+            if (w == 0) continue;
+            const uint32_t k = order_key(sc[b]);
+            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(k >> shift) & 255], w);
+        }
+        __syncthreads();
+        {                                             // fold: 4 threads a bin, 8 warps' histograms each (integer sums: any order)
+            const int bin = t & 255, part = t >> 8;
+            int sum = 0;
+#pragma unroll
+            for (int w2 = part * 8; w2 < part * 8 + 8; ++w2) sum += hist[w2][bin];
+            s_fold[part][bin] = sum;
+        }
+        __syncthreads();
+        if (warp == 0) {                              // the digit: the serial scan's result by a suffix scan + ballot
+            int v8[8], loc = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int bn = lane * 8 + i;
+                v8[i] = ((s_fold[0][bn] + s_fold[1][bn]) + s_fold[2][bn]) + s_fold[3][bn];
+                loc += v8[i];
+            }
+            int suf = loc;                            // bins of lanes >= lane
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_down_sync(0xffffffffu, suf, o);
+                if (lane + o < 32) suf += y;
+            }
+            int run = above + (suf - loc);            // above + bins > lane * 8 + 7
+            int best = -1, bcum = 0;
+#pragma unroll
+            for (int i = 7; i >= 0; --i) {
+                const int d = lane * 8 + i;
+                if (best < 0 && d > 0 && run + v8[i] >= width) { best = d; bcum = run; }
+                if (best < 0) run += v8[i];
+            }
+            const unsigned m = (unsigned) __ballot_sync(0xffffffffu, best >= 0);
+            if (m != 0u) {
+                const int src = 31 - __clz((int) m);
+                const int d = __shfl_sync(0xffffffffu, best, src), c = __shfl_sync(0xffffffffu, bcum, src);
+                if (lane == 0) { s_digit = d; s_above = c; }
+            } else {
+                const int tot = __shfl_sync(0xffffffffu, suf, 0);   // every bin
+                const int b0 = __shfl_sync(0xffffffffu, v8[0], 0);   // bin 0
+                if (lane == 0) { s_digit = 0; s_above = above + tot - b0; }
+            }
+        }
+        __syncthreads();
+        prefix |= (uint32_t) s_digit << shift;
+        above = s_above;
+        __syncthreads();
+    }
+    const uint32_t thr = prefix;
+    const int eq_budget = (int) (width - above);      // cells equal to thr that fit, lowest index first
+    const int64_t w0 = (int64_t) warp * 32 * per;
+    int gt = 0, eq = 0;
+    for (int64_t b = w0 + lane; b < nb && b < w0 + 32 * per; b += 32) {
+        const int w = weight(b);
+        if (w == 0) continue;
+        const uint32_t k = order_key(sc[b]);
+        if (k > thr) gt += w;
+        else if (k == thr) eq += w;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        gt += __shfl_xor_sync(0xffffffffu, gt, o);
+        eq += __shfl_xor_sync(0xffffffffu, eq, o);
+    }
+    if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
+    __syncthreads();
+    if (t == 0) {                                     // per warp: the selected cells and the tied cells before it
+        int eb = 0, sb = 0;
+        for (int w2 = 0; w2 < TK_T / 32; ++w2) {
+            const int g2 = s_gt[w2], e2 = s_eq[w2];
+            const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
+            s_gt[w2] = sb;
+            s_eq[w2] = eb;
+            sb += g2 + take;
+            eb += e2;
+        }
+    }
+    __syncthreads();
+    int run_sel = s_gt[warp], run_eq = s_eq[warp];
+    for (int64_t r0 = w0; r0 < nb && r0 < w0 + 32 * per; r0 += 32) {
+        const int64_t b = r0 + lane;
+        const int w = b < nb ? weight(b) : 0;
+        const uint32_t k = w ? order_key(sc[b]) : 0u;
+        const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
+        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
+        int pe = my_eq;                               // tied cells up to and with this lane
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, pe, o);
+            if (lane >= o) pe += y;
+        }
+        const int left = eq_budget - (run_eq + pe - my_eq);
+        const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
+        const int my_sel = my_gt + take;
+        int ps = my_sel;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, ps, o);
+            if (lane >= o) ps += y;
+        }
+        int32_t* dst = out + run_sel + ps - my_sel;
+        for (int c = 0; c < my_sel; ++c) dst[c] = (int32_t) (b * R + c);
+        run_eq += __shfl_sync(0xffffffffu, pe, 31);
+        run_sel += __shfl_sync(0xffffffffu, ps, 31);
+    }
+}
+static bool ps5_topk_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PS5_TOPK"); return v == nullptr || std::atoi(v) != 0; }();
+    return on;
+}
+#endif
+
 
 // Block scores with every key block read ONCE for all of a call's queries (block_scores_kernel's grid is
 // (max_blocks / 8) x nq: ~24,600 mostly-idle blocks per layer at a decode window, each key re-read per query).  A fixed
@@ -3049,6 +3198,54 @@ static int qsa_wide_sm_count() {
     }
     return sms;
 }
+
+#if defined(__HIPCC__)
+// PS5 (gfx1013, RDNA1): the scores of a single-query decode step bit for bit block_scores_multi_kernel's, as a GEMV.  The multi kernel gives a
+// key block to a warp: lane l forms the 4-term dot of dims 4l..4l+3 per head, five xor shuffles (16, 8, 4, 2, 1) sum the 32 lane partials, and
+// the relu of each head is added in head order.  Here one thread owns a key (its 32 float4 in registers): the same 32 partials with the same
+// expression, summed in the same pairs (p[i] + p[i + 16], then + 8, + 4, + 2, + 1: the butterfly gives every lane that value, float add
+// commutes), the same relu sum, the dead block and the +1e9 of an incomplete block as there.  PS5, 64K context: 90 -> 31 us a call; 256K:
+// 348 -> 96 us (kernels/scores_bench.hip of the PS5 port).  STRATA_PS5_DEC_SCORER=0 keeps the multi kernel.
+__device__ __forceinline__ float ps5_sd_dot4(const float4 k4, const float4 q4) { return k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w; }
+constexpr int kPs5ScoreNT = 64;
+__global__ void __launch_bounds__(kPs5ScoreNT) block_scores_ps5_dec_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
+                                                                         const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+                                                                         int64_t max_blocks, float* __restrict__ out) {
+    __shared__ __align__(16) float qs[IDX_HEADS * IDX_DIM];
+    const int tid = threadIdx.x;
+    const int64_t n_kv = steps[kStepNKv], n_bid = steps[kStepNBid];
+    const int64_t b0 = (int64_t) blockIdx.x * kPs5ScoreNT;
+    if (b0 > n_bid) return;   // the multi kernel's early exit (block-uniform)
+    for (int i = tid; i < IDX_HEADS * IDX_DIM / 4; i += kPs5ScoreNT) reinterpret_cast<float4*>(qs)[i] = reinterpret_cast<const float4*>(q_idx)[i];
+    __syncthreads();
+    const int64_t b = b0 + tid;
+    if (b > n_bid || b >= max_blocks) return;
+    const float4* src = reinterpret_cast<const float4*>(b == n_bid ? dead : pooled + b * IDX_DIM);
+    float4 kp[32];
+#pragma unroll
+    for (int l = 0; l < 32; ++l) kp[l] = src[l];
+    float score = 0.0f;
+#pragma unroll
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        const float* qh = qs + h * IDX_DIM;
+        float a[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i)
+            a[i] = ps5_sd_dot4(kp[i], *reinterpret_cast<const float4*>(qh + i * 4)) + ps5_sd_dot4(kp[i + 16], *reinterpret_cast<const float4*>(qh + (i + 16) * 4));
+#pragma unroll
+        for (int w = 8; w >= 1; w >>= 1)
+#pragma unroll
+            for (int i = 0; i < w; ++i) a[i] = a[i] + a[i + w];
+        score += a[0] > 0.0f ? a[0] : 0.0f;
+    }
+    if (b == n_bid && n_kv % R != 0) score += 1e9f;
+    out[b] = score;
+}
+static bool ps5_dec_scorer_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PS5_DEC_SCORER"); return v == nullptr || std::atoi(v) != 0; }();
+    return on;
+}
+#endif
 
 // Queries of different slots, each with its own indexer keys: blockIdx.y is the query, and its CTAs run exactly the
 // single-query call of block_scores_multi_kernel (qsa_block_scores_slots).
@@ -3349,7 +3546,7 @@ int scores_thread_arch() {
         cudaDeviceProp properties{};
         arch = 0;
         if (cudaGetDeviceProperties(&properties, device) == cudaSuccess)
-            arch = gfx_arch_is_gfx12(properties.gcnArchName) ? 2 : gfx_arch_is_discrete_rdna3(properties.gcnArchName) ? 1 : 0;
+            arch = gfx_arch_is_gfx12(properties.gcnArchName) ? 2 : (gfx_arch_is_discrete_rdna3(properties.gcnArchName) || std::strncmp(properties.gcnArchName, "gfx10", 5) == 0) ? 1 : 0;   // PS5 port: gfx10 (gfx1013) opts in like gfx1100 (STRATA_SCORES_THREAD=1)
         cached_device = device;
         cudaGetLastError();
     }
@@ -4516,6 +4713,15 @@ void qsa_block_scores(const ::strata::operations::SelectorOp& dispatch_policy, c
         return;
 #endif
     if (dispatch_policy.multi && nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
+#if defined(__HIPCC__)
+        if (nq == 1 && ps5_dec_scorer_on()) {   // PS5: the multi kernel's bits as a GEMV (block_scores_ps5_dec_kernel)
+            block_scores_ps5_dec_kernel<<<(unsigned) ((max_blocks + kPs5ScoreNT - 1) / kPs5ScoreNT), kPs5ScoreNT, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps,
+                                                                                                                                        max_blocks, scores);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores ps5 decode: %s\n", cudaGetErrorString(e)); std::exit(1); }
+            return;
+        }
+#endif
         // QSAROWS: STRATA_QSA_ROWS=1 (exactly) takes block_scores_rows_kernel (NQ<=4, or NQ<=8 under nv8211 SMEM path) - the same bits
         const bool rows_env=dispatch_policy.rows;
         if (rows_env && qsa_block_scores_rows(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream)) return;
@@ -4604,10 +4810,11 @@ void qsa_block_scores(const ::strata::operations::SelectorOp& dispatch_policy, c
     // STRATA_SCORES_THREAD: 1 = on (gfx1100, gfx12), 0 = off, unset = on for gfx12 only (gfx1100: off, nothing measured here)
     const int thread_env=dispatch_policy.thread;
     // The bound is the ACTUAL live extent. A reserved 256K context never enables this by itself.
+    static const int64_t thread_min_blocks = [] { const char* v = std::getenv("STRATA_PS5_SCORES_THREAD_MIN_BLOCKS"); return v ? std::max<int64_t>(1, std::atoll(v)) : 16385; }();
     // STRATA_HALO_Q4 (exact and fast form): the same kernel on the Strix Halo (gfx1151) from qsa_halo_scores_min() blocks;
     // with the switch off (or another card) halo is false and the condition is the old one.
     const bool halo = thread_env != 0 && qsa_halo_mode() != 0;
-    if (thread_env != 0 && active_blocks >= (halo ? qsa_halo_scores_min() : 16385) && active_blocks <= max_blocks && nq >= 64 &&
+    if (thread_env != 0 && active_blocks >= (halo ? qsa_halo_scores_min() : thread_min_blocks) && active_blocks <= max_blocks && nq >= 64 &&
         (halo || scores_thread_arch() == 2 || (thread_env == 1 && scores_thread_arch() == 1))) {
         static thread_local bool logged = false;
         if (!logged && (thread_env == -1 || dispatch_policy.log_thread)) {
@@ -4735,6 +4942,17 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         const int64_t min_tok = alt_min_env >= 0 ? alt_min_env : (r9700_sel > 0 ? (int64_t) 16384 : (simt_env < 0 && simt_v == 2 ? (int64_t) 28672 : (int64_t) 0));
         if (reach_all * R < min_tok) return false;
     }
+    // PS5: a single query with a block count (the eager decode step: the SSD tier keeps HIP graphs off) takes the GEMV decode scorer, as the
+    // captured step does (the same bits as there); simt2 would compute 32 query rows for it
+#if defined(__HIPCC__)
+    if (nq == 1 && simt_v != 0 && ps5_dec_scorer_on()) {
+        const int64_t reach1 = std::min<int64_t>(max_blocks, (active_blocks > 0 ? active_blocks : max_blocks) + 1);   // + the tail block (b == n_bid)
+        block_scores_ps5_dec_kernel<<<(unsigned) ((reach1 + kPs5ScoreNT - 1) / kPs5ScoreNT), kPs5ScoreNT, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, max_blocks, scores);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc (ps5 decode): %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return true;
+    }
+#endif
     if (simt_v != 0 && !(wmma_on && sel_gfx12_device())) {
         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
         const bool rdna2 = sel_gfx103_device();
@@ -5691,10 +5909,20 @@ void qsa_block_topk(const ::strata::operations::SelectorOp& dispatch_policy, con
         } else
 #endif
 #endif
+#if defined(__HIPCC__)
+        if (ps5_topk_on()) block_topk_wide_ps5_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        else
+#endif
         block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     } else
     if (reach <= (int64_t) TK_T * TK_PER)
         block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+#if defined(__HIPCC__)
+    else if (nq <= 4 && ps5_topk_on())
+        // PS5: a decode step's few queries past 135K cells: the register kernel's 66 keys a thread spill on gfx1013 (192 us at 256K);
+        // block_topk_wide_ps5_kernel gives the same ids in 112 us
+        block_topk_wide_ps5_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+#endif
     else
         block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     const cudaError_t e = cudaGetLastError();

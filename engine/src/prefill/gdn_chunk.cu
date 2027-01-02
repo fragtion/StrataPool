@@ -221,6 +221,121 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
     for (int r = 0; r < NS; ++r) state[((size_t) (w * NS + r) * HV + hh) * S + col] = W[r];
 }
 
+// PS5 port (HIP, no matrix cores): gdn_chunk_fwd_kernel with software prefetching, the same arithmetic in the same order (bit-identical).
+// On gfx1013 the FMA scan was latency-bound: each token began with the global loads of its k / q rows and warp 0 loaded beta / v inside the
+// serial solve, and the state update loaded one k row per step before its FMAs; with ~44 KB of LDS per CTA only 2 CTAs share a WGP, so nothing
+// hid those round trips.  Here the next token's rows (and beta / v) are in flight while the current token is processed, and the update loop
+// keeps the next k row in flight.  STRATA_PS5_GDN_PF=0 runs gdn_chunk_fwd_kernel.
+__global__ void __launch_bounds__(128) gdn_chunk_fwd_pf_kernel(float* __restrict__ state, float* __restrict__ oc,
+                                                               const float* __restrict__ h,
+                                                               const float* __restrict__ beta,
+                                                               const float* __restrict__ gcum,
+                                                               const float* __restrict__ A,
+                                                               const float* __restrict__ P, int nchunks) {
+    const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = STRATA_GDN_QH(hh, HK, HV);
+    const int w = threadIdx.x >> 5, c = threadIdx.x & 31, col = j0 + c;
+    __shared__ float red[2][2][4][NS], dlt[CH][NS], As[CH][CH], Ps[CH][CH], ex[CH][2];
+    float W[NS];
+#pragma unroll
+    for (int r = 0; r < NS; ++r)
+        W[r] = state[((size_t) (w * NS + r) * HV + hh) * S + col];
+    const float rsqrt_S = rsqrtf((float) S);
+    for (int ch = 0; ch < nchunks; ++ch) {
+        const int64_t base = (size_t) ch * CH;
+        const float sg = gcum[(base + CH - 1) * HV + hh];
+        const float* Ap = A + ((size_t) ch * HV + hh) * CH * CH;
+        const float* Pp = P + ((size_t) ch * HV + hh) * CH * CH;
+        for (int i = threadIdx.x; i < CH * CH; i += blockDim.x) {
+            As[i / CH][i % CH] = Ap[i];
+            Ps[i / CH][i % CH] = Pp[i];
+        }
+        if (threadIdx.x < CH) {
+            const float gc = gcum[(base + threadIdx.x) * HV + hh];
+            ex[threadIdx.x][0] = expf(gc);
+            ex[threadIdx.x][1] = expf(sg - gc);
+        }
+        float4 kn[NS / 4], qn[NS / 4];
+        float bn = 0.0f, vn = 0.0f;
+        auto load_tok = [&](int t) {
+            const float4* kp = reinterpret_cast<const float4*>(h + (base + t) * C + (size_t) HK * S + (size_t) qh * S + w * NS);
+            const float4* qp = reinterpret_cast<const float4*>(h + (base + t) * C + (size_t) qh * S + w * NS);
+#pragma unroll
+            for (int i = 0; i < NS / 4; ++i) { kn[i] = kp[i]; qn[i] = qp[i]; }
+            if (w == 0) {
+                bn = beta[(base + t) * HV + hh];
+                vn = h[(base + t) * C + (size_t) 2 * HK * S + (size_t) hh * S + col];
+            }
+        };
+        load_tok(0);
+        __syncthreads();
+        const float sg_exp = ex[CH - 1][0];
+        for (int t = 0; t < CH; ++t) {
+            float kt[NS], qt[NS];
+#pragma unroll
+            for (int i = 0; i < NS / 4; ++i) {
+                kt[4 * i] = kn[i].x; kt[4 * i + 1] = kn[i].y; kt[4 * i + 2] = kn[i].z; kt[4 * i + 3] = kn[i].w;
+                qt[4 * i] = qn[i].x; qt[4 * i + 1] = qn[i].y; qt[4 * i + 2] = qn[i].z; qt[4 * i + 3] = qn[i].w;
+            }
+            const float b = bn, v_t = vn;
+            if (t + 1 < CH) load_tok(t + 1);
+            float up = 0.0f, up1 = 0.0f, qp = 0.0f, qp1 = 0.0f;
+#pragma unroll
+            for (int r = 0; r < NS; r += 2) {
+                const float w0 = W[r], w1 = W[r + 1];
+                up = fmaf(kt[r], w0, up);
+                up1 = fmaf(kt[r + 1], w1, up1);
+                qp = fmaf(qt[r], w0, qp);
+                qp1 = fmaf(qt[r + 1], w1, qp1);
+            }
+            red[t & 1][0][w][c] = up + up1;
+            red[t & 1][1][w][c] = qp + qp1;
+            __syncthreads();
+            if (w == 0) {
+                const float u_t = red[t & 1][0][0][c] + red[t & 1][0][1][c] + red[t & 1][0][2][c] + red[t & 1][0][3][c];
+                const float qW_t =
+                    red[t & 1][1][0][c] + red[t & 1][1][1][c] + red[t & 1][1][2][c] + red[t & 1][1][3][c];
+                float d = b * (v_t - ex[t][0] * u_t), d1 = 0.0f;
+#pragma unroll 8
+                for (int s = 0; s < t; s += 2) {
+                    d = fmaf(-As[t][s], dlt[s][c], d);
+                    if (s + 1 < t) d1 = fmaf(-As[t][s + 1], dlt[s + 1][c], d1);
+                }
+                d += d1;
+                dlt[t][c] = d;
+                float o = ex[t][0] * qW_t + Ps[t][t] * d, o1 = 0.0f;
+#pragma unroll 8
+                for (int s = 0; s < t; s += 2) {
+                    o = fmaf(Ps[t][s], dlt[s][c], o);
+                    if (s + 1 < t) o1 = fmaf(Ps[t][s + 1], dlt[s + 1][c], o1);
+                }
+                oc[((base + t) * HV + hh) * S + col] = (o + o1) * rsqrt_S;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < NS; ++r) W[r] *= sg_exp;
+        float4 kk[NS / 4];
+        auto load_k = [&](int s2) {
+            const float4* kp = reinterpret_cast<const float4*>(h + (base + s2) * C + (size_t) HK * S + (size_t) qh * S + w * NS);
+#pragma unroll
+            for (int i = 0; i < NS / 4; ++i) kk[i] = kp[i];
+        };
+        load_k(0);
+        for (int s2 = 0; s2 < CH; ++s2) {
+            float kt[NS];
+#pragma unroll
+            for (int i = 0; i < NS / 4; ++i) { kt[4 * i] = kk[i].x; kt[4 * i + 1] = kk[i].y; kt[4 * i + 2] = kk[i].z; kt[4 * i + 3] = kk[i].w; }
+            if (s2 + 1 < CH) load_k(s2 + 1);
+            const float ds = dlt[s2][c] * ex[s2][1];
+#pragma unroll
+            for (int r = 0; r < NS; ++r) W[r] = fmaf(kt[r], ds, W[r]);
+        }
+        __syncthreads();   // the next chunk restages As / Ps / ex / dlt
+    }
+#pragma unroll
+    for (int r = 0; r < NS; ++r) state[((size_t) (w * NS + r) * HV + hh) * S + col] = W[r];
+}
+
 // ---------------------------------------------------------------- wmma (m16n16k16) variant
 //
 // The FMA scan above is correct but latency-bound: per token it streams k_t and q_t from global into
@@ -649,6 +764,11 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
             cudaEventRecord(pe0, cs);
         }
         if (!use_wmma) {
+#if defined(__HIPCC__)
+            static const bool pf = [] { const char* e = std::getenv("STRATA_PS5_GDN_PF"); return !(e && e[0] == '0'); }();
+            if (pf) gdn_chunk_fwd_pf_kernel<<<dim3(NSE, HV), 128, 0, cs>>>(state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV, w.gcum, w.A, w.P, nch);
+            else
+#endif
             gdn_chunk_fwd_kernel<<<dim3(NSE, HV), 128, 0, cs>>>(state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV,
                                                                 w.gcum, w.A, w.P, nch);
             check("fwd");

@@ -27,6 +27,7 @@
 #include "strata/platform/io_priority.hpp"
 #include "strata/core/adapt_async_default.hpp"
 #include "strata/core/async_promo.hpp"
+#include "strata/core/stall_stacks_linux.hpp"
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
 #include "strata/core/kqp_parallel.hpp"
@@ -2942,6 +2943,8 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
     }
 #if defined(_WIN32)
     if (want_stacks) stall_stacks::print(f);
+#else
+    (void) strata::core::stall_stacks_linux::print(f);   // which wait each thread is in, before the GPU's waits are released
 #endif
     int64_t pause_before = -1;   // the GPU pause counter at the first pass, for the change over the 2 s
     for (int pass = 0; pass < 2; ++pass) {
@@ -5830,6 +5833,9 @@ int main(int argc, char** argv) {
                              "experts (--vram-reserve-mib keeps VRAM back)\n", o.expert_cache);
         o.expert_cache = -1;
     }
+    // STRATA_POOL_WORKER_FILE=1: a worker whose RAM cannot hold its layers' experts (a console: 8 GB of VRAM, < 7 GB of RAM) keeps
+    // the low-RAM modes: VRAM first, then the budgeted RAM copy, the rest from its drive
+    const bool pool_worker_file = pool_worker && [] { const char* v = std::getenv("STRATA_POOL_WORKER_FILE"); return v != nullptr && v[0] == '1'; }();
     if (pool_any) {
         const char* why = nullptr;
         if (pool_coord && pool_worker) why = "--pool-peers (the coordinator) and --pool-listen (a worker) exclude each other";
@@ -5838,7 +5844,7 @@ int main(int argc, char** argv) {
             why = "a pool node uses one GPU (no --layer-split; the pool is the split)";
         else if (o.vision) why = "images are not supported in a pool yet: turn vision off for the pool's model";
         else if (o.expert_cache_remote[0] > 0) why = "--expert-cache-remote is not supported in a pool";
-        else if (o.mmap_experts || o.resident_cpu_experts)
+        else if ((o.mmap_experts || o.resident_cpu_experts) && !(pool_worker && pool_worker_file))
             why = "the low-RAM modes are not supported in a pool: each PC already holds only its own layers' experts";
         else if (!o.shared_expert_arena.empty()) why = "--shared-expert-arena is not supported in a pool";
         else if (!strata::pool::parse_wire(o.pool_wire, pool_wire) ||
@@ -8326,6 +8332,19 @@ int main(int argc, char** argv) {
                          (double) native_embed.bytes() / 1048576.0,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count());
         }
+        strata::core::set_native_embed(&native_embed);
+        if (native_embed.staged()) {   // PS5 STRATA_PS5_EMBED_STAGED: the tokens only the GPU knows come from the drafter's vocabulary
+            if (o.batch > 0) {
+                std::fprintf(stderr, "strata generate: STRATA_PS5_EMBED_STAGED is for one conversation at a time (no --batch)\n");
+                return 2;
+            }
+            const std::string dv = !o.mtp_draft_vocab.empty() ? o.mtp_draft_vocab
+                                 : !o.mtp.empty() ? o.mtp + "/draft_vocab.bin" : std::string();
+            std::string verr;
+            if (dv.empty() || !native_embed.load_draft_vocab(dv, verr))
+                std::fprintf(stderr, "strata PS5: no draft-vocabulary table (%s): a draft chain of more than one step would stop "
+                                     "the engine (--spec 2 drafts one token a round)\n", dv.empty() ? "no --mtp" : verr.c_str());
+        }
     }
     // Plan v0.3 P1: tensors served in native form are not also loaded in canonical form (~2.7 GB of VRAM back
     // to the expert cache with --native).  `--keep-canonical` loads both, as before.
@@ -8701,7 +8720,8 @@ int main(int argc, char** argv) {
         static uint64_t first_avail = 0;
         if (first_avail == 0) first_avail = ra;
         h.set("ram_total", (int64_t) rt);
-        h.set("ram_avail", (int64_t) first_avail);
+        // (a worker that reads its experts from the drive needs no RAM for them: the split search must not count them)
+        h.set("ram_avail", (int64_t) first_avail + (pool_worker_file && o.mmap_experts ? (int64_t) strata::kernels::cpu::expert_layout().total : 0));
         h.set("reserve_mib", (int64_t) o.vram_reserve_mib);
         h.set("kv_resident", o.kv_resident);   // its own --kv-resident: the pinned K/V copies its range will take
         h.set("pin_room", pool_pin_room((int64_t) rt));
@@ -11658,6 +11678,8 @@ int main(int argc, char** argv) {
             kqp_cuda_24gb_skv_pre;
         const bool skv_pool_active = strata::core::shared_kv_pool_enabled() || kqp_skv_pre;
         const char* auto_kv_env = ::strata::program::RuntimeConfig::value("STRATA_KV_AUTO_RESIDENT");
+        if (auto_kv_env == nullptr && o.kv_grow)   // PS5: STRATA_PS5_KV_GROW_RESIDENT=1 asks for --kv-grow; the automatic K/V window would turn it off
+            if (const char* v = std::getenv("STRATA_PS5_KV_GROW_RESIDENT"); v != nullptr && v[0] == '1') auto_kv_env = "0";
         const bool kve3_explicit = strata::program::kve3_auto::enabled();
 
         strata::program::kv_auto_spill::AutoKvSpillInput ki{};
@@ -12172,6 +12194,10 @@ int main(int argc, char** argv) {
             bool remote = false;
             for (const int r : o.expert_cache_remote) remote = remote || r > 0;
             const bool asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
+            // PS5 (opt-in STRATA_PS5_KV_GROW_RESIDENT=1): also beside a partial RAM copy (--resident-budget-gib).  An expert the
+            // cache gives up is then read like any other miss - from the RAM copy when it holds it, else from the file (with
+            // STRATA_PS5_STAGE_PCIE the GPU computes either); a trim refills slots from the profile as before.
+            static const bool ps5_kvg_resident = [] { const char* v = std::getenv("STRATA_PS5_KV_GROW_RESIDENT"); return v != nullptr && std::atoi(v) != 0; }();
 #ifdef STRATA_Q4_TP2
             bool tp2_vmm_ok = true;
             if (tp2_active) {
@@ -12180,7 +12206,7 @@ int main(int argc, char** argv) {
             }
 #endif
             const bool on = asked && !multi_gpu && !pool_any && o.kv_resident <= 0 &&
-                            !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
+                            !o.expert_profile.empty() && (!o.resident_cpu_experts || ps5_kvg_resident) && o.expert_cache != 0 && !remote &&
                             strata::core::vmm_available() &&
 #ifdef STRATA_Q4_TP2
                             tp2_vmm_ok &&
@@ -14863,6 +14889,7 @@ int main(int argc, char** argv) {
             const uint64_t exp_tot_uma = strata::kernels::cpu::expert_layout().total;
             const char* d1151 = ::strata::program::RuntimeConfig::value("STRATA_GFX1151_DEFAULTS");
             if (cudaGetDevice(&ud) == cudaSuccess && cudaGetDeviceProperties(&up, ud) == cudaSuccess && up.integrated &&
+                !strata::kernels::gfx_arch_is(up.gcnArchName, "gfx1013") &&   // PS5: a fixed GPU pool the OS does not count, and the GPU's free figure is that pool's
                 strata::core::detail::host_available_memory(uh)) {
                 const bool is_carveout_96_32 =
 #if !defined(STRATA_HIP_GFX906)
@@ -18759,7 +18786,21 @@ int main(int argc, char** argv) {
     // cache that cannot give slots (no VMM range, residency table or expert source, or a top at or under the floor)
     // only means the K/V grows from new VRAM (kv_grow_rules.hpp).  Before, such a start left the pools at their first
     // cells and a longer prompt wrote past them (an illegal memory access).
+#if defined(STRATA_USE_HIP)
+    const std::string kv_trim_arch = [&]() -> std::string {   // hip_kv_trim_keep_mapped(): the PS5 hands the K/V's chunks back
+        cudaDeviceProp ap{};
+        if (cudaGetDeviceProperties(&ap, primary_device) != cudaSuccess) { (void) cudaGetLastError(); return {}; }
+        return ap.gcnArchName;
+    }();
+#endif
     auto kvg_start = [&](int64_t top) {
+        // PS5 (STRATA_PS5_STAGE_CAP=N): a quiet point after the load - the stage buffers the cache fill grew past N go back
+        if (const char* c = std::getenv("STRATA_PS5_STAGE_CAP"); c != nullptr && std::atoi(c) > 0 && srcp == &src) {
+            const size_t before = src.stage_pool_size();
+            const size_t freed = src.ps5_trim_stage_pool((size_t) std::atoi(c));
+            std::fprintf(stderr, "strata PS5: stage pool %zu buffers, trimmed to %zu (STRATA_PS5_STAGE_CAP%s)\n", before,
+                         before - freed, freed == 0 && before > (size_t) std::atoi(c) ? ": one is busy" : "");
+        }
 #if defined(STRATA_USE_HIP)
         // #11426 / #8367: on HIP, enforce a safe minimum expert-cache floor (>= 25% of initial slots, at least 128)
         // for both GGUF and Q4S (.strata) models so elastic KV growth never evicts nearly all hot VRAM experts;
@@ -18940,7 +18981,7 @@ int main(int argc, char** argv) {
 #else
             false,
 #endif
-            ::strata::program::RuntimeConfig::value("STRATA_Q4_ELASTIC_KEEP"));
+            ::strata::program::RuntimeConfig::value("STRATA_Q4_ELASTIC_KEEP"), kv_trim_arch.c_str());
         const bool can_remap_cache = !hip_keep_kv;
 #else
         constexpr bool can_remap_cache = true;
@@ -19031,6 +19072,15 @@ int main(int argc, char** argv) {
     };
     // Room for `cells` cells (rounded up to a step).  `quiesce` must leave nothing running on the device and land
     // the adaptive tier's swaps (a swap in flight could still be writing a slot given up here).
+    // PS5 STRATA_PS5_KV_DEMOTE=1 (opt-in): an expert the K/V pushes out of the GPU cache goes to the RAM tier (kvg_ensure),
+    // and a K/V trim keeps the two tiers disjoint (kvg_trim); the trim's part also runs beside STRATA_RAM_ADAPT
+    static const bool ps5_kv_demote = [] { const char* v = std::getenv("STRATA_PS5_KV_DEMOTE"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool ps5_ram_follow = ps5_kv_demote || [] { const char* v = std::getenv("STRATA_RAM_ADAPT"); return v != nullptr && std::atoi(v) > 0; }();
+    // PS5 STRATA_PS5_RAM_FOLLOW_CELLS=N (default 0: always): the two switches above work only while the K/V holds N cells or
+    // more.  Following the routing pays off once the K/V has taken many of the GPU cache's slots (160K tokens: +20 %); in a
+    // short chat its copies only cost time (prose: -12 %).  Under N the RAM tier is the start's: the profile's hottest
+    // experts outside the GPU cache; a K/V trim back under N restores that (kvg_trim).
+    static const int64_t ps5_follow_cells = [] { const char* v = std::getenv("STRATA_PS5_RAM_FOLLOW_CELLS"); return v != nullptr ? (int64_t) std::max(0ll, std::atoll(v)) : (int64_t) 0; }();
     auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
         // Lazy streamed host K/V (STRATA_KV_HOST_LAZY=1): pin host steps before any device copy touches them.
         if (strata::core::qsa_kv_host_lazy() &&
@@ -19061,7 +19111,7 @@ int main(int argc, char** argv) {
             return false;
         }
 #endif
-        int64_t gave = 0, moved = 0;
+        int64_t gave = 0, moved = 0, demoted = 0;
 #ifdef STRATA_Q4_TP2
         int64_t gave1 = 0;
         // the expert cache gives the K/V slots only when kvg_start found it able to (kvg.from_cache); otherwise the
@@ -19086,6 +19136,75 @@ int main(int argc, char** argv) {
                 return u * 1048576.0f - (float) rank[(size_t) i];
             };
             const auto& lay = strata::kernels::cpu::expert_layout();
+            // PS5 STRATA_PS5_KV_DEMOTE=1: the RAM tier is the cache's complement, chosen at start by the profile's rank, so an
+            // expert given up here was read from the drive at every routing until the K/V shrank again - although it is
+            // hotter than what the RAM tier holds.  Now it takes the RAM place of its layer's coldest RAM expert when it is
+            // hotter than that one (same heat as above), and that one goes to the file tier instead.  The blob is copied
+            // out of its slot before the slot is reused or unmapped (the slot holds the file's bytes, as the adaptive
+            // tier's exchanges rely on), and installed once its own move is done.  The device is quiet (quiesce), so
+            // nothing reads the RAM place being replaced.
+#if defined(STRATA_HAVE_Q4S)
+            const bool demote_on = ps5_kv_demote && target >= ps5_follow_cells && srcp == &src && src.complement_ready() && !lay.sk;   // (experts of one size a layer)
+#else
+            const bool demote_on = ps5_kv_demote && target >= ps5_follow_cells && srcp == &src && src.complement_ready();
+#endif
+            std::vector<std::vector<std::pair<float, int32_t>>> ram_cold;   // per layer: its RAM residents, hottest first
+            std::vector<uint8_t> demote_buf;
+            auto demote_pick = [&](int32_t ev) -> int32_t {   // the RAM expert `ev` would replace, or -1
+                if (!demote_on || ev < 0) return -1;
+                const int64_t layer = ev / g.n_expert;
+                if (src.ps5_part_stashed(layer, ev % g.n_expert)) return -1;   // it comes back with its part
+                if (ram_cold.empty()) {
+                    ram_cold.assign((size_t) g.n_layers, {});
+                    for (int64_t l = 0; l < g.n_layers; ++l)
+                        for (int32_t x = 0; x < (int32_t) g.n_expert; ++x) {
+                            const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) x;
+                            if (host_res[i] < 0 && src.has_resident(l, x)) ram_cold[(size_t) l].emplace_back(heat((int32_t) i), x);
+                        }
+                    for (auto& v : ram_cold)
+                        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                }
+                const auto& c = ram_cold[(size_t) layer];
+                return !c.empty() && c.back().first < heat(ev) ? c.back().second : -1;
+            };
+            auto demote_fetch = [&](int32_t ev, int32_t slot) -> bool {   // `ev`'s blob out of its slot
+                const int64_t layer = ev / g.n_expert;
+                const uint64_t bytes = lay.blob_bytes(layer);
+                if (slot < 0 || xcache.slot_offset(slot + 1) - xcache.slot_offset(slot) < bytes) return false;
+                if (demote_buf.size() < (size_t) bytes) demote_buf.resize((size_t) bytes);
+                if (cudaMemcpy(demote_buf.data(), xcache.device_slot(slot), (size_t) bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
+                return true;
+            };
+            auto demote_commit = [&](int32_t ev, int32_t out) {   // demote_fetch's blob into `out`'s RAM place
+                const int64_t layer = ev / g.n_expert;
+                const int32_t e = (int32_t) (ev % g.n_expert);
+                // STRATA_PS5_KV_DEMOTE_CHECK=1 (the test runs): the slot's bytes against the file's, before they go to RAM;
+                // a difference is counted and the expert goes to the file tier as before
+                static const bool check = [] { const char* v = std::getenv("STRATA_PS5_KV_DEMOTE_CHECK"); return v != nullptr && std::atoi(v) != 0; }();
+                if (check) {
+                    static std::vector<uint8_t> file_bytes;
+                    static int64_t checked = 0, differed = 0;
+                    const size_t bytes = (size_t) lay.blob_bytes(layer);
+                    if (file_bytes.size() < bytes) file_bytes.resize(bytes);
+                    const bool same = src.copy_blob(layer, e, file_bytes.data()) && std::memcmp(file_bytes.data(), demote_buf.data(), bytes) == 0;
+                    ++checked;
+                    if (!same) ++differed;
+                    if (!same || (checked & (checked - 1)) == 0)   // every difference, and at 1, 2, 4, 8, ... checks
+                        std::fprintf(stderr, "strata PS5 demote check: %lld of %lld blobs taken from the GPU cache equal the file's%s\n",
+                                     (long long) (checked - differed), (long long) checked,
+                                     same ? "" : " - this one does NOT: it stays on the file tier");
+                    if (!same) return;
+                }
+                if (!src.ps5_install_resident(layer, e, out, demote_buf.data())) return;
+                auto& c = ram_cold[(size_t) layer];
+                c.pop_back();
+                const std::pair<float, int32_t> me(heat(ev), e);
+                c.insert(std::upper_bound(c.begin(), c.end(), me, [](const auto& a, const auto& b) { return a.first > b.first; }), me);
+                ++demoted;
+            };
 #if defined(STRATA_USE_HIP)
             // #11426: allocate elastic KV growth from free VRAM above reserve BEFORE evicting hot expert cache slots
             // for all HIP models (GGUF + Q4S), not only Q4S.
@@ -19174,6 +19293,10 @@ int main(int argc, char** argv) {
                         vi = cold[(size_t) pick].expert;
                         const int32_t vs = cold[(size_t) pick].slot;
                         nib::guard_raw(layer, "the elastic K/V's slot move (kvg_ensure)");
+                        // the move overwrites vi's slot: its blob first (PS5 STRATA_PS5_KV_DEMOTE)
+                        const int32_t d_out = demote_pick(vi);
+                        const bool d_got = d_out >= 0 && xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) >= lay.blob_bytes(layer) &&
+                                           demote_fetch(vi, vs);
                         if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < need_bytes ||
                             cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
                                        (size_t) need_bytes, cudaMemcpyDeviceToDevice) != cudaSuccess)
@@ -19183,9 +19306,14 @@ int main(int argc, char** argv) {
                             host_res[(size_t) oi] = vs;
                             host_res[(size_t) vi] = strata::core::kNotResident;
                             ++moved;
+                            if (d_got) demote_commit(vi, d_out);
                         }
                     }
-                    if (vi < 0) host_res[(size_t) oi] = strata::core::kNotResident;
+                    if (vi < 0) {
+                        if (const int32_t d_out = demote_pick(oi); d_out >= 0 && demote_fetch(oi, (int32_t) kvg.lo))
+                            demote_commit(oi, d_out);
+                        host_res[(size_t) oi] = strata::core::kNotResident;
+                    }
                     ++kvg.evicted;
                 }
             }
@@ -19282,6 +19410,11 @@ int main(int argc, char** argv) {
         }
         if (tp2_active && (gave > 0 || gave1 > 0) && !tp2_sync_combined_res()) return false;
 #endif
+        {   // PS5 (STRATA_PS5_RAM_TAIL_MIB): the chunks the cache cannot give are new memory: the RAM tier gives back parts
+            // first if MemAvailable would not cover them (the device is quiet here: `quiesce` ran above)
+            const int64_t fresh_need = need - (int64_t) kvg.spare.size();
+            if (fresh_need > 0 && srcp != nullptr) (void) srcp->ps5_ram_make_room(fresh_need * (int64_t) strata::core::vmm_granularity());
+        }
         int64_t fresh = 0;
 #ifdef STRATA_Q4_TP2
         int64_t fresh1 = 0;
@@ -19325,6 +19458,9 @@ int main(int argc, char** argv) {
         kvg.fresh += fresh;
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         ++kvg.grows;
+        char demote_note[96] = "";
+        if (ps5_kv_demote)
+            std::snprintf(demote_note, sizeof demote_note, "; %lld of the experts it gave went to the RAM tier", (long long) demoted);
 #ifdef STRATA_Q4_TP2
         if (tp2_active) {
             std::fprintf(stderr, "strata: [strata-tp2] K/V grown to %lld cells (%.2f GiB across 2 GPUs); "
@@ -19335,10 +19471,10 @@ int main(int argc, char** argv) {
         } else
 #endif
         std::fprintf(stderr, "strata: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
-                             "%lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
+                             "%lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s%s\n",
                      (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
                      (long long) gave, (long long) moved, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
-                     (long long) xcache.slots(),
+                     (long long) xcache.slots(), demote_note,
 #if defined(STRATA_HAVE_Q4S)
                      fresh > 0 ? (!strata::kernels::cpu::expert_layout().sk || kvg.lo <= kvg.floor ? " - and new VRAM, the cache being at its floor" : " - from free VRAM") : "");
 #else
@@ -19368,7 +19504,7 @@ int main(int argc, char** argv) {
 #else
             false,
 #endif
-            ::strata::program::RuntimeConfig::value("STRATA_Q4_ELASTIC_KEEP"));
+            ::strata::program::RuntimeConfig::value("STRATA_Q4_ELASTIC_KEEP"), kv_trim_arch.c_str());
         if (hip_keep_kv) return true;
 #endif
         // #1128: a parked conversation comes back through kvg_ensure's grow, so a K/V that fell to a short request's
@@ -19388,6 +19524,7 @@ int main(int argc, char** argv) {
         }
 #else
         if (kvg.cells < target + 2 * kvg.step || kvg.lo >= kvg.top) return true;
+        const bool ps5_followed = ps5_ram_follow && ps5_follow_cells > 0 && kvg.cells >= ps5_follow_cells;
         strata::core::qsa_kv_elastic_shrink(target, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
 #endif
         kvg.cells = strata::core::qsa_kv_elastic_cells();
@@ -19475,6 +19612,10 @@ int main(int argc, char** argv) {
             const int64_t c0 = (int64_t) (xcache.slot_offset(kvg.lo) / G);
             int64_t cend = c0, need = (int64_t) kvg.spare.size();
             while (cend < c1 && need > 0) need -= r.mapped(cend++) ? 0 : 1;
+            std::vector<std::pair<strata::core::VmmRange*, int64_t>> fresh;   // STRATA_PS5_MAP_GUARD: checked before the refill copies
+            for (int64_t c = c0; c < cend; ++c)
+                if (!r.mapped(c)) fresh.emplace_back(&r, c);
+            const int64_t ev0 = strata::core::vmm_evicted_ms();
             if (!r.map_range(c0, cend, [&]() -> strata::core::VmmChunk {
                     if (kvg.spare.empty()) return 0;
                     const strata::core::VmmChunk h = kvg.spare.back();
@@ -19482,6 +19623,10 @@ int main(int argc, char** argv) {
                     return h;
                 }))
                 std::fprintf(stderr, "strata: the expert cache could not take its VRAM back from the K/V\n");
+            else {
+                fresh.erase(std::remove_if(fresh.begin(), fresh.end(), [&](const auto& f) { return !r.mapped(f.second); }), fresh.end());
+                (void) strata::core::vmm_guard_fresh(fresh, ev0, "the expert cache's chunks back from the K/V");
+            }
         }
         const int64_t lo0 = kvg.lo;
         while (kvg.lo < kvg.top) {   // a slot whose chunks are all mapped again holds an expert again
@@ -19535,6 +19680,74 @@ int main(int argc, char** argv) {
         }
         for (const auto& [i, s] : filled) host_res[i] = s;
         kvg.refilled += (int64_t) filled.size();
+        // PS5 (STRATA_PS5_KV_DEMOTE, STRATA_RAM_ADAPT): a refilled expert the RAM tier holds too - it went there when the
+        // K/V took its slot, or the RAM tier followed the routing - gives its RAM place to the hottest expert of its layer
+        // that neither tier holds (one read from the file each), so the RAM tier keeps holding only what the cache does
+        // not.  The refill's copies out of those places have landed (the sync above).
+        int64_t handed = 0;
+        if (ps5_ram_follow && srcp == &src && src.complement_ready() && !filled.empty()) {
+            std::vector<int32_t> prank(host_res.size(), (int32_t) profile.size());
+            for (size_t r = 0; r < profile.size(); ++r)
+                prank[(size_t) profile[r].first * (size_t) g.n_expert + (size_t) profile[r].second] = (int32_t) r;
+            auto pheat = [&](size_t i) -> float {   // as kvg_ensure's: the adaptive tier's counts, then the profile's rank
+                const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[i];
+                return u * 1048576.0f - (float) prank[i];
+            };
+            std::vector<std::vector<std::pair<float, int32_t>>> outside((size_t) g.n_layers);   // per layer, coldest first
+            std::vector<char> built((size_t) g.n_layers, 0);
+            for (const auto& f : filled) {
+                const int64_t l = (int64_t) (f.first / (size_t) g.n_expert);
+                const int32_t e = (int32_t) (f.first % (size_t) g.n_expert);
+                if (!src.has_resident(l, e)) continue;
+                auto& c = outside[(size_t) l];
+                if (!built[(size_t) l]) {
+                    built[(size_t) l] = 1;
+                    for (int32_t x = 0; x < (int32_t) g.n_expert; ++x) {
+                        const size_t k = (size_t) l * (size_t) g.n_expert + (size_t) x;
+                        if (host_res[k] < 0 && !src.has_resident(l, x) && !src.ps5_part_stashed(l, x)) c.emplace_back(pheat(k), x);
+                    }
+                    std::sort(c.begin(), c.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                }
+                while (!c.empty()) {
+                    const int32_t z = c.back().second;
+                    c.pop_back();
+                    if (src.replace_resident(l, z, e)) { ++handed; break; }
+                }
+            }
+        }
+        // PS5 STRATA_PS5_RAM_FOLLOW_CELLS: back under N cells, the RAM places go back to the experts the profile ranks first
+        // among those the GPU cache does not hold (one read from the file each); nothing follows the routing from here on,
+        // so the last conversation's experts would stay there otherwise
+        int64_t homed = 0;
+        if (ps5_followed && kvg.cells < ps5_follow_cells && srcp == &src && src.complement_ready()) {
+            const auto th = std::chrono::steady_clock::now();
+            std::vector<int32_t> prank(host_res.size(), (int32_t) profile.size());
+            for (size_t r = 0; r < profile.size(); ++r)
+                prank[(size_t) profile[r].first * (size_t) g.n_expert + (size_t) profile[r].second] = (int32_t) r;
+            std::vector<std::pair<int32_t, int32_t>> cand;
+            std::vector<int32_t> ins, outs;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                size_t places = 0;
+                cand.clear(); ins.clear(); outs.clear();
+                for (int32_t x = 0; x < (int32_t) g.n_expert; ++x) {
+                    const size_t k = (size_t) l * (size_t) g.n_expert + (size_t) x;
+                    if (host_res[k] >= 0 || src.ps5_part_stashed(l, x)) continue;
+                    cand.emplace_back(prank[k], x);
+                    if (src.has_resident(l, x)) ++places;
+                }
+                std::sort(cand.begin(), cand.end());
+                for (size_t i = 0; i < cand.size(); ++i) {
+                    const bool has = src.has_resident(l, cand[i].second);
+                    if (i < places && !has) ins.push_back(cand[i].second);
+                    else if (i >= places && has) outs.push_back(cand[i].second);
+                }
+                for (size_t i = 0; i < ins.size() && i < outs.size(); ++i)
+                    if (src.replace_resident(l, ins[i], outs[i])) ++homed;
+            }
+            std::fprintf(stderr, "strata PS5: the K/V is back under %lld cells: %lld RAM places returned to the profile's experts in %.0f ms "
+                                 "(STRATA_PS5_RAM_FOLLOW_CELLS)\n", (long long) ps5_follow_cells, (long long) homed,
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th).count());
+        }
         // res_put waits for its copy: the next reader can be a verify window (a non-blocking stream) right away
         if (res_put(d_res) != cudaSuccess) return false;
 #endif
@@ -19628,6 +19841,13 @@ int main(int argc, char** argv) {
         }
         if (tp2_active && !tp2_sync_combined_res()) return false;
 #endif
+        if (srcp != nullptr) srcp->ps5_kv_trimmed();   // PS5: RAM-tier parts the K/V took may come back
+        char handed_note[96] = "";
+#ifndef STRATA_Q4_TP2   // the two-card trim above (CUDA) has no RAM-tier hand-over to count
+        if (ps5_ram_follow)
+            std::snprintf(handed_note, sizeof handed_note, "; %lld of them were in RAM too: their places went to other experts",
+                          (long long) handed);
+#endif
         ++kvg.trims;
 #ifdef STRATA_Q4_TP2
         if (tp2_active) {
@@ -19639,7 +19859,7 @@ int main(int argc, char** argv) {
         } else
 #endif
         std::fprintf(stderr, "strata: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from "
-                             "the profile\n", (long long) kvg.cells, (long long) (kvg.lo - lo0));
+                             "the profile%s\n", (long long) kvg.cells, (long long) (kvg.lo - lo0), handed_note);
         return true;
     };
     // ---- the resident RAM mode (--resident-experts / --resident-cpu-experts): the experts the GPU cache does not
@@ -20216,6 +20436,15 @@ int main(int argc, char** argv) {
                          (long long) xcache.resident(),
                          o.adapt_every > 0 && o.adapt_swaps > 0 ? "exchange them with the GPU cache (no file reads)"
                                                                 : "off");
+            // PS5: a RAM-tier part that comes back skips the experts the GPU cache holds by then (the adaptive tier keeps running)
+            src.ps5_set_gpu_query([&host_res](size_t i) { return i < host_res.size() && host_res[i] >= 0; });
+            // PS5 test (STRATA_PS5_TEST_HOLD=1, a proof run only): the picture reader's hold from the start, so a whole run reads
+            // the RAM tier's tail from the files (STRATA_PS5_RAM_TAIL_MIB) - its tokens must equal a run without it
+            if (const char* th = std::getenv("STRATA_PS5_TEST_HOLD"); th != nullptr && th[0] == '1') {
+                (void) cudaDeviceSynchronize();
+                const int64_t freed = src.ps5_ram_make_room((int64_t) 1 << 40);   // every releasable part goes
+                std::fprintf(stderr, "strata PS5 test: every releasable part of the RAM tier given back from the start (%lld MiB)\n", (long long) freed);
+            }
         } else if (q4s_layout()) {
             // #10083: plain message for .strata files where GGUF resident-RAM switches do not apply
             std::fprintf(stderr, "strata generate: note: resident RAM options (--resident-cpu-experts / --resident-budget-gib) "
@@ -27385,6 +27614,8 @@ int main(int argc, char** argv) {
                                      w_windows ? w_ms_verify / (double) w_windows : 0.0, (long long) w_prefill,
                                      w_ms_prefill > 0 ? 1000.0 * (double) w_prefill / w_ms_prefill : 0.0,
                                      look > 0 ? 100.0 * (double) hits / (double) look : 0.0, w_ckpts.size());
+                        if (const std::string pr = ver.profile_by_t_report(); !pr.empty())   // STRATA_VERIFY_PROFILE=1: this PC's GPU stages
+                            std::fprintf(stderr, "strata pool: GPU stages per window width (ms):\n%s", pr.c_str());
                         std::printf("POOL REQ windows=%lld tokens=%lld prompt=%lld ms_verify=%.1f ms_prompt=%.1f hits=%lld lookups=%lld\n",
                                     (long long) w_windows, (long long) w_tokens, (long long) w_prefill, w_ms_verify,
                                     w_ms_prefill, (long long) hits, (long long) look);
@@ -28671,6 +28902,22 @@ int main(int argc, char** argv) {
                 reserve = std::strtoll(tk[0].c_str(), nullptr, 10);
                 dev_sel = (int) std::strtoll(tk[1].c_str(), nullptr, 10);
             } else { e = "expected: VRAM [reserve_mib] [dev]"; return false; }
+            {   // PS5 (STRATA_PS5_STAGE_GROW): the expert cache does not shrink here (the resident RAM mode), but the RAM the file
+                // tier's stage pool took during decode is what the server's picture reader needs.  A reserve of 1024 MiB or more
+                // (the reader's elastic_mib) holds that RAM free until the next VRAM below it (the reader stopped).
+                std::string pinfo;
+                // (the stage pool is trimmed here: nothing may still run on the GPU - a verify window's spin kernels wait for
+                // the host, and freeing a page-locked buffer waits for the GPU)
+                if (!ver.wait_commit(e)) return false;
+                adapt_quiesce();
+                if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("VRAM: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+                const int r = src.ps5_room_hold(reserve >= 1024, (int64_t) reserve, pinfo);
+                if (r < 0) { e = pinfo; return false; }
+                if (r > 0) {
+                    std::printf("VRAM reserve_mib=%lld %s\n", reserve, pinfo.c_str());
+                    return true;
+                }
+            }
             if (!xcache.segmented()) {
 #if defined(STRATA_Q4_LITE)
                 e = "VRAM needs an engine started with --vram-elastic (--serve)";
@@ -36663,6 +36910,7 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     return 1;
                 }
+                if (srcp != nullptr) srcp->ps5_request_quiet();   // PS5: given-back RAM-tier parts may come back (quiet device)
             }
             // STRATA_KV_HOST_SHRINK=1: reclaim pinned host K/V steps past this prompt (or longest parked conversation
             // when STRATA_KV_GROW_HOLD=1). Skipped with batch slots because g_kv_lazy spans every session.
@@ -43203,9 +43451,17 @@ int main(int argc, char** argv) {
                     if (src.complement_ready() && !src.soft_commit_exchanges()) {
                         apply_pending(true);   // not possible here: the plain wait
                     } else {
+                        // PS5 STRATA_PS5_DEVPLAN_GATE: the device's table first gets these experts as not resident (their
+                        // copies are landing: a device-planned group that routes to one waits for the host's plan, and the
+                        // host waits for the layer's copies), the host's table the slots; the next apply_pending uploads all
+                        static const bool ps5_dp_gate = [] { const char* v = std::getenv("STRATA_PS5_DEVPLAN_GATE"); return v != nullptr && v[0] == '1'; }();
+                        if (ps5_dp_gate) {
+                            for (const auto& [i, slot] : pending) host_res[(size_t) i] = strata::core::kNotResident;
+                            res_upload();   // (synchronous: res_put waits for its copy)
+                        }
                         for (const auto& [i, slot] : pending) host_res[(size_t) i] = slot;
                         if (peer.valid()) peer.flip_pending();   // its copies land over its own link, gated the same way
-                        res_upload();
+                        if (!ps5_dp_gate) res_upload();
                         aflipped = true;
                         ++aov_flips;
                         agate.active.store(true, std::memory_order_release);
@@ -43219,10 +43475,14 @@ int main(int argc, char** argv) {
                 // RAM places of experts of their layer that are not routed to (count below 0.5), one pair per layer,
                 // the largest difference first.  One blob read each, on this thread; the RAM stays the same size, and
                 // the routing, the weights and the VRAM tier's own rule are untouched.
-                static const int ram_adapt_n = [] {
+                static const int ram_adapt_env = [] {
                     const char* e = ::strata::program::RuntimeConfig::value("STRATA_RAM_ADAPT");
                     return e != nullptr ? std::max(0, std::atoi(e)) : 0;
                 }();
+                // PS5 STRATA_PS5_RAM_FOLLOW_CELLS: only from that K/V size on
+                const int ram_adapt_n = (kvg.on ? kvg.cells : (int64_t) p) >= ps5_follow_cells ? ram_adapt_env : 0;
+                // PS5 STRATA_PS5_RAM_ADAPT_MAX=N (default 0: no limit): at most N pairs a window, the largest gain first
+                static const size_t ram_adapt_max = [] { const char* e = std::getenv("STRATA_PS5_RAM_ADAPT_MAX"); return e != nullptr ? (size_t) std::max(0, std::atoi(e)) : (size_t) 0; }();
                 if (ram_adapt_n > 0 && ram_adapt2.on && !first_window && !drive.d.usage.empty() && pending.empty() &&
                     (!ajob || astate == AState::Idle) && src.complement_ready() && !multi_gpu && !peer.valid() &&
                     !remote_opt && o.batch == 0) {
@@ -43248,7 +43508,7 @@ int main(int argc, char** argv) {
                             if (r[e] >= 0) continue;   // in VRAM
                             const float ue = u[e] + (sd != nullptr ? sd[e] : 0.0f);
                             if (src.has_resident(l, e)) outs.push_back({ue, e});
-                            else if (ue >= 2.0f) ins.push_back({ue, e});
+                            else if (ue >= 2.0f && !src.ps5_part_stashed(l, e)) ins.push_back({ue, e});   // PS5: back with its part
                         }
                         // the GPU tier's own next picks are left to it: its round takes the layer's most used experts
                         // outside VRAM (about 2 a layer a round), and a RAM place spent on one of them is skipped at the
@@ -43314,7 +43574,7 @@ int main(int argc, char** argv) {
                         for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                             if (r[e] >= 0) continue;   // in VRAM: the RAM copy does not hold it
                             if (src.has_resident(l, e)) outs.push_back(e);
-                            else if (u[e] >= kRamAdaptRouted) ins.push_back(e);
+                            else if (u[e] >= kRamAdaptRouted && !src.ps5_part_stashed(l, e)) ins.push_back(e);   // PS5: back with its part
                         }
                         const size_t ni = std::min(ins.size(), kRamAdaptPerLayer), no = std::min(outs.size(), kRamAdaptPerLayer);
                         std::partial_sort(ins.begin(), ins.begin() + (std::ptrdiff_t) ni, ins.end(),
@@ -43329,6 +43589,7 @@ int main(int argc, char** argv) {
                     // the incoming expert was usually just read for the window before: a pair whose `in` still sits in that
                     // read's stage buffer moves with a copy out of it (no file read); n caps only the pairs that need the file read
                     int file_left = ram_adapt_n;
+                    if (ram_adapt_max > 0 && swaps.size() > ram_adapt_max) swaps.resize(ram_adapt_max);
                     for (const RamSwap& x : swaps) {
                         if (src.replace_resident_staged(x.layer, x.in, x.out)) continue;
                         if (file_left > 0) { --file_left; src.replace_resident(x.layer, x.in, x.out); }
@@ -43368,6 +43629,14 @@ int main(int argc, char** argv) {
                     std::printf("ERR the K/V cannot grow: %s\n",
                                 kvg.on ? "no VRAM is left" : "no pinned RAM is left");
                     return 1;
+                }
+                // PS5 test only (STRATA_PS5_KVG_STRESS=N): every N windows the K/V grows one more step, up to the context - the
+                // decode-time grow (expert-cache chunks unmapped, mapped into the K/V, cleared) many times in one run
+                static const int kvg_stress = [] { const char* v = std::getenv("STRATA_PS5_KVG_STRESS"); return v != nullptr ? std::max(0, std::atoi(v)) : 0; }();
+                static int64_t kvg_stress_n = 0;
+                if (kvg_stress > 0 && kvg.on && ++kvg_stress_n % kvg_stress == 0 && kvg.cells < o.max_context) {
+                    if (!kvg_ensure(std::min<int64_t>(o.max_context, kvg.cells + 1), adapt_quiesce))
+                        std::fprintf(stderr, "strata PS5: KVG stress: the K/V could not grow past %lld cells\n", (long long) kvg.cells);
                 }
                 tr("window", p, T);
                 // plan 7 (Phase 5, case A): the mask's rows go to verify whole - verify masks min(rows, T)
@@ -47968,6 +48237,20 @@ int main(int argc, char** argv) {
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
                         drive.d.pcie_num);
+        if (srcp == &src && rounds > 0 && strata::core::FileExpertSource::ps5_ahead_n() > 0) {
+            const strata::core::FileExpertSource::Ps5AheadCounters pc = src.ps5_ahead_counters();
+            std::printf("%-24s %llu blobs read ahead (%.2f a layer), %llu asked for by a layer, %llu predictions late; "
+                        "%llu batches, %.1f ms/round reading (whole run); predictions: %llu calls (%llu deeper), %llu experts, %llu in RAM, "
+                        "%llu below the confidence bar, %llu over the cap\n", "ps5 read-ahead", (unsigned long long) pc.read,
+                        (double) pc.read / (double) (rounds * g.n_layers), (unsigned long long) pc.used, (unsigned long long) pc.late,
+                        (unsigned long long) pc.batches, pc.busy_ms / (double) rounds, (unsigned long long) pc.calls,
+                        (unsigned long long) pc.deeper, (unsigned long long) pc.seen, (unsigned long long) pc.ram,
+                        (unsigned long long) pc.lowconf, (unsigned long long) pc.cut);
+        }
+        if (rounds > 0 && drive.d.ps5_stage_pcie > 0)
+            std::printf("%-24s %lld file-tier experts computed by the GPU from pinned stage buffers (STRATA_PS5_STAGE_PCIE, whole run); "
+                        "the stage pool holds %zu buffers\n",
+                        "ps5 stage pcie", (long long) drive.d.ps5_stage_pcie, src.stage_pool_size());
         if (rounds > 0 && ver.pcie_balance_on()) {
             const strata::core::PcieModel& pm = drive.d.pcie_model;
             std::printf("%-24s CPU %.0f us + %.0f an expert + %.0f a PCIe one, GPU %.0f us + %.0f a PCIe expert (the "

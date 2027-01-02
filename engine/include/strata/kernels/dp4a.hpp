@@ -40,7 +40,7 @@ __device__ __forceinline__ int strata_dp4a(const int a, const int b, const int c
 /// six-instruction SDWA sequence; v_sad_u8 adds four unsigned bytes in one, and a signed byte XOR 0x80 is that byte
 /// plus 128.  Integer arithmetic, so the same int as the dp4a form on every input; other cards keep that form.
 __device__ __forceinline__ int strata_bytesum2(int a, int b) {
-#if defined(__gfx1010__)
+#if defined(__gfx1010__) || defined(__gfx1013__)   // gfx1013: PS5 / BC-250, no dot instructions either
     return int(__builtin_amdgcn_sad_u8(uint32_t(a) ^ 0x80808080u, 0u,
                                        __builtin_amdgcn_sad_u8(uint32_t(b) ^ 0x80808080u, 0u, 0u))) - 1024;
 #else

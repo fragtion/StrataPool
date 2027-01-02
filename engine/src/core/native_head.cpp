@@ -12,6 +12,13 @@
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
+#include <mutex>
+#include <cerrno>
+#include <cstring>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -917,6 +924,18 @@ const NativeEmbed* native_embed() { return g_embed; }
 NativeEmbed::~NativeEmbed() {
     if (host_) cudaFreeHost(host_);
     else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
+    for (int i = 0; i < kSlots; ++i)
+        if (slot_host_[i]) cudaFreeHost(slot_host_[i]);
+    if (ident_) cudaFree(ident_);
+    if (eg_ev_) { if (eg_ev_live_) cudaEventSynchronize((cudaEvent_t) eg_ev_); cudaEventDestroy((cudaEvent_t) eg_ev_); }
+    if (eg_host_) cudaFreeHost(eg_host_);
+    delete (std::mutex*) eg_mu_;
+    if (vhost_) cudaFreeHost(vhost_);
+    if (vmap_) cudaFree(vmap_);
+    if (vtmp_) cudaFree(vtmp_);
+#if !defined(_WIN32)
+    if (fd_ >= 0) ::close(fd_);
+#endif
 }
 
 bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, std::string& err) {
@@ -944,6 +963,41 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             bytes_ = 0;
             return false;
         }
+#if !defined(_WIN32)
+        if (const char* sv = std::getenv("STRATA_PS5_EMBED_STAGED"); sv != nullptr && sv[0] == '1') {
+            fd_ = ::open(gguf.path().c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd_ < 0) { err = "native embedding (STRATA_PS5_EMBED_STAGED): cannot open " + gguf.path(); return false; }
+            file_off_ = gguf.data_start() + t->offset;
+            type_ = (int) t->type;
+            n_embd_ = n_embd;
+            n_vocab_ = n_vocab;
+            for (int i = 0; i < kSlots; ++i) {
+                void* h = nullptr;
+                void* d = nullptr;
+                if (cudaHostAlloc(&h, (size_t) kSlotRows * row_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                    cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess || d == nullptr) {
+                    (void) cudaGetLastError();
+                    err = "native embedding (STRATA_PS5_EMBED_STAGED): the row slots could not be pinned";
+                    return false;
+                }
+                slot_host_[i] = (uint8_t*) h;
+                slot_dev_[i] = (const uint8_t*) d;
+            }
+            ident_rows_ = 65536;
+            if (cudaMalloc((void**) &ident_, (size_t) ident_rows_ * sizeof(int32_t)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "native embedding (STRATA_PS5_EMBED_STAGED): the index array";
+                return false;
+            }
+            strata::kernels::iq_iota_i32(ident_, ident_rows_, nullptr);
+            (void) cudaDeviceSynchronize();
+            eg_mu_ = new std::mutex();
+            staged_ = true;
+            std::fprintf(stderr, "strata PS5: token embedding staged (STRATA_PS5_EMBED_STAGED): %llu MiB stay in %s, the rows read "
+                                 "per token (%zu B each)\n", (unsigned long long) (bytes_ >> 20), gguf.path().c_str(), row_);
+            return true;
+        }
+#endif
         strata::platform::advise_willneed(gguf.tensor_data(*t), bytes_);   // copied out of the mapping below
         // STRATA_EMBED_VRAM=1: the table in the current device's VRAM instead of mapped host memory. The same
         // bytes, read by the same gather kernels through dev_ (bitwise the same rows); what changes is where a
@@ -1033,11 +1087,138 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
 }
 
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {
+    if (staged_) {   // tokens only the GPU knows: the drafter's vocabulary (a draft chain's step input)
+        if (vdev_ == nullptr || n_tok > vtmp_cap_) {
+            std::fprintf(stderr, "strata PS5: a device-token embedding gather of %lld rows with no draft-vocabulary table "
+                                 "(STRATA_PS5_EMBED_STAGED): refused before it reaches the GPU\n", (long long) n_tok);
+            std::abort();
+        }
+        strata::kernels::iq_embed_remap(tokens, vmap_, n_vocab_, vtmp_, n_tok, stream);
+        strata::kernels::iq_embed_rows(type_, vdev_, row_, vtmp_, n_tok, n_embd_, out, stream);
+        return;
+    }
     strata::kernels::iq_embed_rows(type_, dev_, row_, tokens, n_tok, n_embd_, out, stream);
 }
 
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
+    if (staged_) {
+        const int32_t t32 = (int32_t) token;
+        if (!gather_host(&t32, 1, out, stream)) { std::fprintf(stderr, "strata PS5: embedding row %lld unreadable\n", (long long) token); std::abort(); }
+        return;
+    }
     strata::kernels::iq_dequant_f32(type_, (const uint8_t*) dev_ + (size_t) token * row_, n_embd_, out, stream);
+}
+
+bool NativeEmbed::read_rows(const int32_t* tokens, int64_t n, uint8_t* dst) const {
+#if !defined(_WIN32)
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t t = tokens[i];
+        if (t < 0 || t >= n_vocab_) { std::memset(dst + (size_t) i * row_, 0, row_); continue; }
+        uint8_t* out = dst + (size_t) i * row_;
+        size_t left = row_;
+        uint64_t off = file_off_ + (uint64_t) t * row_;
+        while (left > 0) {
+            const ssize_t r = ::pread(fd_, out, left, (off_t) off);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) return false;
+            out += r; off += (uint64_t) r; left -= (size_t) r;
+        }
+    }
+    return true;
+#else
+    (void) tokens; (void) n; (void) dst;
+    return false;
+#endif
+}
+
+bool NativeEmbed::load_draft_vocab(const std::string& path, std::string& err) {
+    if (!staged_) return true;
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { err = "cannot open " + path; return false; }
+    std::vector<int32_t> ids;
+    int32_t v = 0;
+    while (std::fread(&v, 4, 1, f) == 1) ids.push_back(v);
+    std::fclose(f);
+    if (ids.empty()) { err = path + " is empty"; return false; }
+    const int64_t n = (int64_t) ids.size();
+    void* h = nullptr;
+    void* d = nullptr;
+    if (cudaHostAlloc(&h, (size_t) n * row_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess || d == nullptr) {
+        (void) cudaGetLastError();
+        if (h) cudaFreeHost(h);
+        err = "the draft-vocabulary rows could not be pinned";
+        return false;
+    }
+    if (!read_rows(ids.data(), n, (uint8_t*) h)) { cudaFreeHost(h); err = "the draft-vocabulary rows could not be read"; return false; }
+    std::vector<int32_t> map((size_t) n_vocab_, -1);
+    for (int64_t i = 0; i < n; ++i)
+        if (ids[(size_t) i] >= 0 && ids[(size_t) i] < n_vocab_) map[(size_t) ids[(size_t) i]] = (int32_t) i;
+    vtmp_cap_ = kSlotRows;
+    if (cudaMalloc((void**) &vmap_, map.size() * sizeof(int32_t)) != cudaSuccess ||
+        cudaMemcpy(vmap_, map.data(), map.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMalloc((void**) &vtmp_, (size_t) vtmp_cap_ * sizeof(int32_t)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFreeHost(h);
+        err = "the draft-vocabulary map could not be placed";
+        return false;
+    }
+    vhost_ = h;
+    vdev_ = d;
+    std::fprintf(stderr, "strata PS5: the drafter's %lld-token vocabulary pinned for device-token gathers (%.0f MiB)\n",
+                 (long long) n, (double) n * row_ / 1048576.0);
+    return true;
+}
+
+bool NativeEmbed::stage_slot(int slot, const int32_t* host_tokens, int64_t n) const {
+    if (!staged_ || slot < 0 || slot >= kSlots || n < 0 || n > kSlotRows) return false;
+    return read_rows(host_tokens, n, slot_host_[slot]);
+}
+
+void NativeEmbed::gather_slot(int slot, int64_t n, float* out, void* stream) const {
+    if (!staged_ || slot < 0 || slot >= kSlots || n > kSlotRows || n > ident_rows_) {
+        std::fprintf(stderr, "strata PS5: a staged embedding gather out of range (slot %d, %lld rows)\n", slot, (long long) n);
+        std::abort();
+    }
+    strata::kernels::iq_embed_rows(type_, slot_dev_[slot], row_, ident_, n, n_embd_, out, stream);
+}
+
+bool NativeEmbed::gather_host(const int32_t* host_tokens, int64_t n, float* out, void* stream) const {
+    if (!staged_ || n <= 0) return n == 0;
+    std::lock_guard<std::mutex> lk(*(std::mutex*) eg_mu_);
+    if (eg_ev_live_) { (void) cudaEventSynchronize((cudaEvent_t) eg_ev_); eg_ev_live_ = false; }   // the buffer's last gather
+    for (int64_t at = 0; at < n;) {
+        const int64_t k = std::min<int64_t>(n - at, ident_rows_);
+        if (eg_cap_ < k) {
+            if (eg_host_) cudaFreeHost(eg_host_);
+            eg_host_ = nullptr;
+            eg_dev_ = nullptr;
+            eg_cap_ = 0;
+            void* h = nullptr;
+            void* d = nullptr;
+            const int64_t cap = std::max<int64_t>(k, 2048);
+            if (cudaHostAlloc(&h, (size_t) cap * row_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess || d == nullptr) {
+                (void) cudaGetLastError();
+                if (h) cudaFreeHost(h);
+                return false;
+            }
+            eg_host_ = (uint8_t*) h;
+            eg_dev_ = (const uint8_t*) d;
+            eg_cap_ = cap;
+        }
+        if (!eg_ev_ && cudaEventCreateWithFlags((cudaEvent_t*) &eg_ev_, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (!read_rows(host_tokens + at, k, eg_host_)) return false;
+        strata::kernels::iq_embed_rows(type_, eg_dev_, row_, ident_, k, n_embd_, out + (size_t) at * n_embd_, stream);
+        if (cudaEventRecord((cudaEvent_t) eg_ev_, (cudaStream_t) stream) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        eg_ev_live_ = true;
+        at += k;
+        if (at < n) { (void) cudaEventSynchronize((cudaEvent_t) eg_ev_); eg_ev_live_ = false; }   // the next piece reuses the buffer
+    }
+    return true;
 }
 
 }  // namespace strata::core

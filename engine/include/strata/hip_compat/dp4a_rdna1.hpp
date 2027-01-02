@@ -10,7 +10,7 @@
 
 #include <cstdint>
 
-#if defined(__gfx1010__) || defined(__gfx1012__)
+#if defined(__gfx1010__) || defined(__gfx1012__) || defined(__gfx1013__)   // gfx1013: PS5 / BC-250 "Cyan Skillfish", no dot instructions
 
 namespace strata::hip_compat {
 
