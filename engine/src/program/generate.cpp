@@ -18786,6 +18786,13 @@ int main(int argc, char** argv) {
     // cache that cannot give slots (no VMM range, residency table or expert source, or a top at or under the floor)
     // only means the K/V grows from new VRAM (kv_grow_rules.hpp).  Before, such a start left the pools at their first
     // cells and a longer prompt wrote past them (an illegal memory access).
+#if defined(STRATA_USE_HIP)
+    const std::string kv_trim_arch = [&]() -> std::string {   // hip_kv_trim_keep_mapped(): the PS5 hands the K/V's chunks back
+        cudaDeviceProp ap{};
+        if (cudaGetDeviceProperties(&ap, primary_device) != cudaSuccess) { (void) cudaGetLastError(); return {}; }
+        return ap.gcnArchName;
+    }();
+#endif
     auto kvg_start = [&](int64_t top) {
         // PS5 (STRATA_PS5_STAGE_CAP=N): a quiet point after the load - the stage buffers the cache fill grew past N go back
         if (const char* c = std::getenv("STRATA_PS5_STAGE_CAP"); c != nullptr && std::atoi(c) > 0 && srcp == &src) {
@@ -18974,7 +18981,7 @@ int main(int argc, char** argv) {
 #else
             false,
 #endif
-            ::strata::program::RuntimeConfig::value("STRATA_Q4_ELASTIC_KEEP"));
+            ::strata::program::RuntimeConfig::value("STRATA_Q4_ELASTIC_KEEP"), kv_trim_arch.c_str());
         const bool can_remap_cache = !hip_keep_kv;
 #else
         constexpr bool can_remap_cache = true;
@@ -19497,7 +19504,7 @@ int main(int argc, char** argv) {
 #else
             false,
 #endif
-            ::strata::program::RuntimeConfig::value("STRATA_Q4_ELASTIC_KEEP"));
+            ::strata::program::RuntimeConfig::value("STRATA_Q4_ELASTIC_KEEP"), kv_trim_arch.c_str());
         if (hip_keep_kv) return true;
 #endif
         // #1128: a parked conversation comes back through kvg_ensure's grow, so a K/V that fell to a short request's

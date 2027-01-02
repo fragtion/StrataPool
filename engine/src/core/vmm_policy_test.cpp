@@ -43,6 +43,10 @@ int main() {
     CHECK(!hip_kv_trim_keep_mapped(true, false, "0"));     // explicit opt-out restores hand-back
     CHECK(!hip_kv_trim_keep_mapped(true, true, nullptr));  // Windows HIP unchanged
     CHECK(!hip_kv_trim_keep_mapped(false, false, nullptr));// CUDA unchanged
+    CHECK(hip_kv_trim_keep_mapped(true, false, nullptr, "gfx1031"));
+    CHECK(!hip_kv_trim_keep_mapped(true, false, nullptr, "gfx1013:xnack-"));   // PS5: handed back unless asked to keep
+    CHECK(!hip_kv_trim_keep_mapped(true, false, "", "gfx1013:xnack-"));
+    CHECK(hip_kv_trim_keep_mapped(true, false, "1", "gfx1013:xnack-"));
 
     std::printf("vmm_policy_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;
