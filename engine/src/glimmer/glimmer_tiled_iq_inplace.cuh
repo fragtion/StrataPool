@@ -1478,6 +1478,9 @@ inline bool launch_any_tiled_ffn_gu_tc(
     if (kind == tiled86::kQ6K) {
         return detail::launch_ext_tiled_ffn_gu_impl<tiled86::kQ6K, tiled86::Q6KTiledChunk>(Wg, Wu, X_q8_1, Y_q8_1, K, N, T, s);
     }
+    if (tiled86::is_iq_tiled(kind)) {
+        return tiled86::launch_iq_tiled_ffn_gu_hetero_tc(kind, Wg, kind, Wu, X_q8_1, Y_q8_1, K, N, T, s);
+    }
     if (tiled86::is_inplace_tiled(kind)) {
         return tiled86::launch_tiled_ffn_gu_tc(kind, Wg, Wu, X_q8_1, Y_q8_1, K, N, T, s);
     }
@@ -1512,6 +1515,9 @@ inline bool launch_any_tiled_multi_tc(
     case kIQ2S:   return detail::launch_ext_tiled_multi_impl<kIQ2S, IQ2STiledChunk>(W0, Y0, n0, W1, Y1, n1, W2, Y2, n2, W3, Y3, n3, X_q8_1, K, T, s);
     case kIQ2XS:  return detail::launch_ext_tiled_multi_impl<kIQ2XS, IQ2XSTiledChunk>(W0, Y0, n0, W1, Y1, n1, W2, Y2, n2, W3, Y3, n3, X_q8_1, K, T, s);
     default:
+        if (W2 == nullptr && W3 == nullptr && tiled86::is_iq_tiled(kind)) {
+            return tiled86::launch_iq_tiled_hetero_pair_tc(kind, W0, Y0, n0, kind, W1, Y1, n1, X_q8_1, K, T, s);
+        }
         if (W2 == nullptr && W3 == nullptr && tiled86::is_inplace_tiled(kind)) {
             return tiled86::launch_tiled_pair_tc(kind, W0, Y0, n0, W1, Y1, n1, X_q8_1, K, T, s);
         }
