@@ -903,6 +903,18 @@ std::atomic<bool> g_cpu_pool_busy{false};
 // STRATA_PREFILL_CPU_SHARE_BATCH: a slot is decoding beside this read (Prefill::set_share_blocked): the pool is its windows'
 std::atomic<bool> g_share_blocked{false};
 double g_pinned_share = 1.0;
+// The experts the GPU cannot DMA directly lie in RESIDENT RAM (the arena: locked, large pages where
+// possible), so the stager's copies are plain memcpy at RAM speed - not file reads, not a page-cache copy.  Then an
+// unpinned share is not a reason for the small ring (the 96 slots were measured where the host copies were the limit,
+// IQ3_S on a 64 GB PC): the staging pipeline keeps the pinned ring and gets more copy threads and pinned buffers
+// (Prefill::set_resident_stage; STRATA_STAGE_RESIDENT=0 keeps the old sizing).
+bool g_resident_stage = false;
+inline bool resident_stage() {
+    static const int env = [] { const char* v = std::getenv("STRATA_STAGE_RESIDENT"); return v == nullptr ? -1 : (v[0] != '0'); }();
+    return env < 0 ? g_resident_stage : env == 1;
+}
+// The streamed ring's full size: (nearly) every streamed expert pinned, or the unpinned ones staged from resident RAM.
+inline bool full_ring() { return g_pinned_share >= 0.9 || resident_stage(); }
 // The streamed ring: 384 slots when (nearly) every streamed expert is DMA'd from pinned RAM - measured on Q2_0,
 // 8192-token chunks: 96 slots 1153 tok/s, 384 1294 (the next layer's experts arrive during its attention half) -
 // and 96 when a large share goes through host copies (IQ3_S on 64 GB, a third unpinned: 96 slots 1216, 256 1070 -
@@ -972,7 +984,7 @@ inline int ring_cap() { return fused_ring_deep() && !strata::kernels::cpu::exper
 inline constexpr uint64_t Q2_0_BLOB = 1382400ull;   // the blob of the pack the ring was tuned on
 inline uint64_t ring_bytes() {
     const uint64_t slots = fused_ring_deep() ? 1024ull : 384ull;   // #136: a fused ring holds two layers' experts
-    return (g_pinned_share >= 0.9 ? slots : slots / 4) * Q2_0_BLOB;
+    return (full_ring() ? slots : slots / 4) * Q2_0_BLOB;
 }
 // ...and what that buys on THIS pack, never past ring_cap(): the slot count `init` lays out, and what the auto
 // chunk scan treats as a full ring.  A pack whose blobs are larger than Q2_0's gets fewer slots for the same
@@ -1030,7 +1042,7 @@ inline int ring_slots(size_t T) {
     // is not what is competing for VRAM.
     // 0.1.39's ring (1024 fused / 384 pinned, 96 when a large share goes through host copies), and the #583 byte
     // budget the auto scan chose for chunks past the size 0.1.39's rule would have picked (set_ring_budget)
-    const int pinned_ring = g_pinned_share >= 0.9 ? (fused_ring_deep() ? 1024 : 384) : 96;
+    const int pinned_ring = full_ring() ? (fused_ring_deep() ? 1024 : 384) : 96;
     const bool budget = ring_bytes_on() && g_ring_budget > 0 && (int64_t) T > g_ring_small_max;
     const int r = v ? std::atoi(v) : g_ring_override > 0 ? g_ring_override : budget ? g_ring_budget : pinned_ring;
     if (v && r == STAGE) return STAGE; // Explicit opt-in to routed-only staging, including large chunks.
@@ -2239,6 +2251,7 @@ struct Prefill::Impl {
         // stream uploads the next one and downloads the last one while the compute stream works on this one
         float* R2 = nullptr;
         cudaEvent_t ev_in[2] = {}, ev_done[2] = {}, ev_out[2] = {};
+        uint16_t* bdq = nullptr;             // PS5 STRATA_PS5_EXPERT_BATCH: the batched experts' FP16 matrices (a ring of batch + 1)
     } lm;
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
     // STRATA_START_PRE: the first chunk's n-gram rows, gathered into buffer 0 before the run began (prestart_ngram), and whether a
@@ -3264,7 +3277,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
 #endif
     if (stage_le_ < 0) stage_le_ = g.n_layers;
-    if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
+    const bool hands_on = next_ != nullptr || (bool) remote_next;   // POOL: or to the pool's workers
+    if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers ||
+        (stage_le_ < g.n_layers && !hands_on && !headless_) || (stage_le_ == g.n_layers && hands_on) ||
+        (next_ != nullptr && remote_next)) {
         err = "prefill: the stage's layer range is wrong";
         return false;
     }
@@ -3282,9 +3298,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
                 cyc_writes = true;
                 cyc_relays = cyc_relays || v.mprev_out;
             }
-    for (int b = 0; (next_ != nullptr || cyc_writes) && b < 2; ++b)
+    for (int b = 0; (hands_on || cyc_writes) && b < 2; ++b)
 #else
-    for (int b = 0; next_ != nullptr && b < 2; ++b)
+    for (int b = 0; hands_on && b < 2; ++b)
 #endif
         if (!m.hand[b] && cudaHostAlloc((void**) &m.hand[b], (size_t) chunk * D * 4, cudaHostAllocPortable) != cudaSuccess) {
             err = "prefill: the layer split's hand-off buffers";
@@ -3350,11 +3366,17 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
                 std::fprintf(stderr, "prefill: the GGUF experts are %.0f%% in the page cache; the stager takes the RAM profile\n", warm * 100.0);
             }
         }
+        // A large unpinned share staged from resident RAM: 8 copy threads (a quarter of the CPU's, at
+        // least 4) and 64 pinned buffers (~180 MiB of NVFP4 blobs, charged to the GPU's shared budget like any pin).
+        // One memcpy thread already moves ~30 GB/s on a dual-channel DDR5 PC and the pipeline tops at ~25 GB/s there
+        // (RAM-bound: read, write, the DMA's read); the buffers let the copies run a layer's worth ahead of the DMAs.
+        const bool stage_big = !files && g_pinned_share < 0.9 && resident_stage();
         const int gov_ssd_threads = std::clamp(hw / 2, 4, 16);
         const int threads = stv ? std::clamp(std::atoi(stv), 1, 32)
                                 : files ? (cpu_governor_on() ? gov_ssd_threads : 32)
-                                        : std::max(2, std::min(4, hw / 4));
+                                        : stage_big ? std::max(4, std::min(8, hw / 4)) : std::max(2, std::min(4, hw / 4));
         if (files && std::getenv("STRATA_STAGER_RING") == nullptr) m.stager->kRing = 4 * threads;
+        if (stage_big && std::getenv("STRATA_STAGER_RING") == nullptr) m.stager->kRing = 64;
         // pp-opt: with files, each thread claims runs of neighbouring blobs and reads them as one request (copy_blobs);
         // STRATA_STAGER_BATCH=1 is the A/B arm (one blob per request, as before)
         {
@@ -3364,6 +3386,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         }
         if (!m.stager->init((size_t) MAXBLOB(), threads)) ok = false;
         m.stager->batch = std::min(m.stager->batch, m.stager->kRing);
+        if (stage_big)
+            std::fprintf(stderr, "prefill: %.0f%% of the expert bytes are not pinned: the stager copies them from resident RAM with "
+                                 "%d threads into %d pinned buffers (%.0f MiB) and the streamed ring keeps its pinned size "
+                                 "(STRATA_STAGE_RESIDENT=0: 4 threads, 16 buffers, a quarter ring)\n",
+                         100.0 * (1.0 - g_pinned_share), threads, m.stager->kRing,
+                         (double) m.stager->kRing * (double) MAXBLOB() / 1048576.0);
     }
     pf_mark("init: stager ring (pinned host buffers)", tr_last, (uint64_t) m.stager->kRing * (uint64_t) MAXBLOB());
     if (!m.warmer && src != nullptr && src->warms()) {
@@ -4244,7 +4272,11 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         }
         // the input branches: the next token's embedding, and this cell's final residual rows
         if (nemb) {
-            nemb->gather_dev(tok, nb, emb, m.cs);
+            if (nemb->staged()) {   // PS5 STRATA_PS5_EMBED_STAGED: the rows of the host's tokens
+                if (!nemb->gather_host(tk.data(), nb, emb, m.cs)) { err = "prefill: the draft tokens' embedding rows"; return false; }
+            } else {
+                nemb->gather_dev(tok, nb, emb, m.cs);
+            }
         } else {
             const auto* codes = (const uint8_t*) wemb->data;
             const auto* scales = (const float*) (codes + wemb->codes_bytes);
@@ -4683,6 +4715,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
 }
 
 void Prefill::set_pinned_share(double share) { g_pinned_share = share; }
+void Prefill::set_resident_stage(bool on) { g_resident_stage = on; }
 void Prefill::set_ring_override(int slots) { g_ring_override = slots > 0 ? slots : 0; }
 void Prefill::set_ring_budget(int slots, int64_t small_max) {
     g_ring_budget = slots > 0 ? slots : 0;
@@ -5017,7 +5050,7 @@ uint64_t Prefill::bytes_needed_no_ring(const core::ModelGeometry& g, const core:
 }
 
 int64_t Prefill::ring_default_slots() {
-    const int r = g_pinned_share >= 0.9 ? (fused_ring_deep() ? 1024 : 384) : 96;
+    const int r = full_ring() ? (fused_ring_deep() ? 1024 : 384) : 96;
     return (int64_t) std::min(r, ring_cap());
 }
 
@@ -5032,7 +5065,7 @@ int64_t Prefill::ring_cap_for(int64_t old_chunk) {
 
 // the unpinned arm keeps its measured 96 (the PR's rule; the byte budget would have been ~49 slots on IQ3_S)
 int64_t Prefill::ring_max_slots() {
-    return g_pinned_share >= 0.9 ? (int64_t) ring_budget_slots() : (int64_t) std::min(96, ring_cap());
+    return full_ring() ? (int64_t) ring_budget_slots() : (int64_t) std::min(96, ring_cap());
 }
 
 int64_t Prefill::ring_slots_for(int64_t chunk) { return ring_slots((size_t) chunk); }
@@ -6132,7 +6165,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
             if (nemb) {
-                nemb->gather_dev(m.tok_dev, T, m.emb, m.cs);
+                if (nemb->staged()) {   // PS5 STRATA_PS5_EMBED_STAGED
+                    if (!nemb->gather_host(m.tok_host.data(), T, m.emb, m.cs)) { err = "prefill: the embedding rows could not be read"; return false; }
+                } else {
+                    nemb->gather_dev(m.tok_dev, T, m.emb, m.cs);
+                }
             } else {
                 const auto* codes = (const uint8_t*) wemb->data;
                 const auto* scales = (const float*) (codes + wemb->codes_bytes);
@@ -8144,7 +8181,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // design's last question). Every query is selected again from the pooled keys and `dead` rounded
                     // to fp16 (exactly what an fp16 store reads back); the agreement with the fp32 selection is
                     // printed cumulatively after each chunk's last QSA layer. Debug: syncs per layer.
-                    if (static const bool f16chk = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr; f16chk && !sel_paged_direct) {
+                    // (not with STRATA_PS5_POOLED_ELASTIC: it reads the whole capacity, which is not mapped then)
+                    if (static const bool f16chk = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr; f16chk && !sel_paged_direct && st.idx_pooled_allocation != nullptr) {
                         static float *pooled16 = nullptr, *dead16 = nullptr;
                         static int32_t* ids16 = nullptr;
                         static double shared = 0, cells = 0;
@@ -11574,12 +11612,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             continue;   // the second unit reports the chunk
         }
 #endif
-        if (next_ != nullptr) {
+        if (next_ != nullptr || remote_next) {
             // The current hand-off slot was used two chunks ago.
             float* h = m.hand[hand_buf_];
             const int hp = m.hand_pieces;
             bool p2p_stage = false;
-            if (hp == 0 && detail::mmq_tier_sort_requested() && next_->impl_ != nullptr && next_->impl_->device != m.device &&
+            if (hp == 0 && detail::mmq_tier_sort_requested() && next_ != nullptr && next_->impl_ != nullptr && next_->impl_->device != m.device &&
                 next_->impl_->R != nullptr && T <= next_->impl_->T &&
                 strata::core::p2p_topology_safe(m.device, next_->impl_->device)) {
                 int can01 = 0, can10 = 0;
@@ -11642,8 +11680,46 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // Wait only for the DIRECT successor's previous chunk. That successor
             // may already have forwarded its older chunk to later GPUs.
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
+            if (remote_send && remote_recv) {
+                // POOL, pipelined: this chunk goes out while the workers still read the one before.  The sends go one
+                // at a time and in order: the one before this chunk's read the other hand-off slot, and the one
+                // before that read this slot (done: the last chunk's launch waited for it).
+                if (send_run_.valid() && !send_run_.get()) { err = send_err_; return false; }
+                // a chunk the workers already answered with an error stops the prompt here, not at its end
+                if (next_run_.valid() && next_run_.wait_for(std::chrono::seconds(0)) == std::future_status::ready &&
+                    !next_run_.get()) {
+                    err = next_err_;
+                    return false;
+                }
+                send_err_.clear();
+                send_run_ = std::async(std::launch::async, [this, h, tokens, c0, T, p0] {
+                                strata::aux_cpus::pin_current_thread();
+                                return remote_send(h, tokens + c0, T, p0, send_err_);
+                            }).share();
+                // the receives run in chunk order: each waits for the one before it and for its own send
+                next_run_ = std::async(std::launch::async,
+                                       [this, prev = std::move(next_run_), sent = send_run_, tokens, c0, T, p0]() mutable {
+                                           strata::aux_cpus::pin_current_thread();
+                                           if (prev.valid() && !prev.get()) return false;   // next_err_ says why
+                                           if (!sent.get()) {
+                                               next_err_ = send_err_;
+                                               return false;
+                                           }
+                                           return remote_recv(tokens + c0, T, p0, next_err_);
+                                       });
+                hand_buf_ ^= 1;
+                continue;   // the receive reports the chunk (remote_recv)
+            }
             if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
             next_err_.clear();
+            if (remote_next) {   // POOL: the next layers are on other PCs
+                next_run_ = std::async(std::launch::async, [this, h, tokens, c0, T, p0] {
+                    strata::aux_cpus::pin_current_thread();
+                    return remote_next(h, tokens + c0, T, p0, next_err_);
+                });
+                hand_buf_ ^= 1;
+                continue;   // the last stage reports the chunk (on_chunk)
+            }
             if (p2p_stage) {
                 if (!m.p2p_ev && cudaEventCreateWithFlags(&m.p2p_ev, cudaEventDisableTiming) != cudaSuccess) {
                     err = std::string("prefill: the layer split's P2P hand-off event: ") + cudaGetErrorString(cudaGetLastError());
@@ -11980,6 +12056,16 @@ bool lm_force_env() {   // STRATA_PREFILL_LM_FORCE=1 (research): the layer-major
     return v;
 }
 
+bool lm_image_env() {   // STRATA_PS5_LM_IMAGE=1: the layer-major walk takes a picture prompt (one prompt, one stage; lm_prepare)
+    static const bool v = [] { const char* e = std::getenv("STRATA_PS5_LM_IMAGE"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+
+bool lm_image_selftest_env() {   // STRATA_PS5_LM_IMAGE_SELFTEST=1 (test only): lm_run reads a run of text rows as picture rows
+    static const bool v = [] { const char* e = std::getenv("STRATA_PS5_LM_IMAGE_SELFTEST"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+
 bool lm_even_env() {   // even super-chunks (STRATA_PREFILL_LM_EVEN=0: the largest that fits, then the rest)
     static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_LM_EVEN"); return !(e && e[0] == '0'); }();
     return v;
@@ -11997,6 +12083,18 @@ int lm_r_env() {            // 0 auto, 1 vram, 2 host
         return s == "vram" ? 1 : s == "host" ? 2 : 0;
     }();
     return v;
+}
+// PS5 (gfx1013): the card's memory and the RAM are the same chips, so residual rows in pinned RAM cost almost nothing, while a super-chunk cut
+// short by a nearly full card reads the spilled experts from the SSD again for each piece.  The bigger super-chunk wins there.
+bool lm_r_bigger_wins(int device) {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1013");
+#else
+    (void) device;
+    return false;
+#endif
 }
 // VRAM left free while a prompt runs (the verify windows, the driver): 96 MiB when STRATA_PREFILL_LAYER_MAJOR=1 asked for the walk, 192 MiB when
 // it is on by default (super-chunk buffers are freed via lm_release() right after prefill, before verify graph capture)
@@ -12099,6 +12197,11 @@ void Prefill::lm_release() {
     }
     m.lm.dev = nullptr;
     m.lm.dev_borrowed = false;
+    if (m.lm.bdq) {   // PS5 STRATA_PS5_EXPERT_BATCH
+        if (!m.lm.dev) cudaStreamSynchronize(m.cs);
+        cudaFree(m.lm.bdq);
+        m.lm.bdq = nullptr;
+    }
     m.lm.mixed = m.lm.acc = m.lm.inj = m.lm.R = m.lm.w = m.lm.R2 = nullptr;
     m.lm.mixed_h = nullptr;
     m.lm.xa = nullptr;
@@ -12128,6 +12231,9 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
     // no layer-major form
     const bool split = stage_lb_ != 0 || stage_le_ != g.n_layers || next_ != nullptr;
     if (hand_in_ != nullptr) { why = "a layer split's chunk hand-off is in use"; return 0; }
+    // POOL: the coordinator hands each chunk's rows to the workers as it reads it (remote_next), a worker returns them
+    // per chunk (headless): the walk has no such hand-off yet
+    if (remote_next || headless_) { why = "a pool split (its workers take the rows chunk by chunk)"; return 0; }
     if (m.pp || helper_ != nullptr || core::peer_portable()) { why = "a peer GPU"; return 0; }
     // the PLE block (layer 1) reads the token history: on a split it runs in a first stage that holds layers 0 and 1
     // (a later stage never reaches it)
@@ -12135,7 +12241,11 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
         why = "a layer split whose PLE layer is not in the first stage";
         return 0;
     }
-    if (embd_rows != nullptr && (split || has_img)) { why = "an image prompt"; return 0; }
+    if (embd_rows != nullptr && (split || has_img)) {   // picture rows: lm_run reads them at layer 0 (STRATA_PS5_LM_IMAGE=1), for one prompt on one stage only
+        if (!lm_image_env()) { why = "an image prompt"; return 0; }
+        if (lm_force_) { why = "an image prompt in a multi-prompt read"; return 0; }
+        if (split) { why = "an image prompt on a layer split"; return 0; }
+    }
     // features of run_impl this walk does not carry: KVA's approximate late layers (a prompt that wants them takes the chunk-major path, which has it).
     // The DFlash2 drafter's prompt taps it carries for one stage and one prompt (DF-08: lm_run taps a layer's completed output when the next layer starts)
     if (!tap_layers_.empty() && (split || !on_taps || tap_cap_ <= 0)) { why = "the DFlash2 drafter's prompt taps on a layer split"; return 0; }
@@ -12264,6 +12374,10 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
     } else if (sv >= min_s) {
         s_use = sv;
         r_dev = true;
+    }
+    if (mode == 0 && s_use < S && lm_r_bigger_wins(m.device)) {
+        const int64_t sh = fit(false);
+        if (sh > s_use) { s_use = sh; r_dev = false; }
     }
     if (s_use < S && m.borrowed && m.borrow_base != nullptr) {
         borrow_off = (m.borrow_used + 255u) & ~uint64_t(255u);
@@ -13350,6 +13464,49 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const auto t_start = Clock::now();
     const cudaStream_t cs = (cudaStream_t) m.cs;
     Impl::LmBufs& lb = m.lm;
+    // picture rows (STRATA_PS5_LM_IMAGE): lm_prepare admits them for one prompt on one stage only; refused here too
+    const bool lm_split = stage_lb_ != 0 || stage_le_ != g.n_layers || next_ != nullptr;
+    bool lm_pictures = false;   // a picture row inside this read (rows cached before it do not count: run() admits those)
+    for (int64_t i = 0; embd_rows != nullptr && !multi && i < n && !lm_pictures; ++i) lm_pictures = embd_rows[pos0 + i] != nullptr;
+    if (lm_pictures && (lm_split || !lm_image_env())) {
+        err = "prefill: the layer-major walk takes picture rows only for one prompt on one stage, with STRATA_PS5_LM_IMAGE=1";
+        return false;
+    }
+    // restores the caller's embd_rows on every return (the self-test below may set them for this read)
+    const float* const* const embd_saved = embd_rows;
+    struct EmbdRestore {
+        const float* const** slot;
+        const float* const* saved;
+        ~EmbdRestore() { *slot = saved; }
+    } embd_restore{&embd_rows, embd_saved};
+    // STRATA_PS5_LM_IMAGE_SELFTEST=1 (test only): the rows of the text tokens n/3 .. n/3+599 come from the engine's own embedding
+    // (core::embed_row, read back to the host) and are read as picture rows; the result must be bit for bit the same
+    std::vector<float> st_rows;
+    std::vector<const float*> st_ptrs;
+    if (embd_rows == nullptr && lm_image_selftest_env() && lm_image_env() && !multi && !lm_split && n >= 3) {
+        const int64_t a = n / 3, cnt = std::min<int64_t>(600, n - a);
+        float* dev = nullptr;
+        if (cudaMalloc((void**) &dev, (size_t) N * sizeof(float)) != cudaSuccess) {
+            err = "prefill: the self-test's row buffer could not be allocated";
+            return false;
+        }
+        st_rows.resize((size_t) (cnt * N));
+        bool ok = true;
+        for (int64_t i = 0; ok && i < cnt; ++i)
+            ok = core::embed_row(*m.wt, g, segs[0].tokens[a + i], dev, cs, err) &&
+                 cudaMemcpyAsync(st_rows.data() + (size_t) (i * N), dev, (size_t) N * sizeof(float), cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
+                 cudaStreamSynchronize(cs) == cudaSuccess;
+        cudaFree(dev);
+        if (!ok) {
+            if (err.empty()) err = "prefill: the self-test's rows could not be read";
+            return false;
+        }
+        st_ptrs.assign((size_t) (pos0 + n), nullptr);   // indexed by absolute position, as the vision path is
+        for (int64_t i = 0; i < cnt; ++i) st_ptrs[(size_t) (pos0 + a + i)] = st_rows.data() + (size_t) (i * N);
+        embd_rows = st_ptrs.data();
+        std::fprintf(stderr, "strata PS5 LM_IMAGE selftest: text tokens [%lld, %lld) of %lld read as picture rows\n",
+                     (long long) a, (long long) (a + cnt), (long long) n);
+    }
     const int64_t L = g.n_layers;
     // a layer split's stage (2026-10-24): its layers [LB, LE); a later stage's rows arrive in R_host, written by the
     // stage before it, and a stage before the last writes its final rows into the next stage's R_host, then runs
@@ -13661,7 +13818,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const bool need_grp = q4s_l || fz_l || i8_l || group_lm;
         const int want_stage = q4s_l ? std::max(stage_grp(), 128)
                                      : (need_grp ? std::max(stage_grp(), 64) : std::max(STAGE, 32));
-        const int stage_n = m.ring > 0 ? std::min(m.ring, want_stage) : (need_grp ? STAGE_GRP : STAGE);
+        // A group holds up to MMQ_GROUP staged slots until its launch.  Below stream_all_min() the layout's ring is STAGE (8)
+        // slots, so a group's later experts were neither resident nor staged and reached the kernel as null pointers (upstream
+        // #10692 / #10701 / #10724).  Every layout holds at least STAGE_GRP staging buffers (stage_slots(), the slab): use them.
+        const int stage_n = need_grp ? std::min(std::max(m.ring, STAGE_GRP), want_stage)
+                                     : (m.ring > 0 ? std::min(m.ring, want_stage) : STAGE);
         const int max_grp_exps = q4s_l ? kQ4sLmGroupMax : MMQ_GROUP;
         const int max_grp_staged = strata::core::lm_max_grp_staged(max_grp_exps, stage_n);
         struct Entry { int32_t e, r0, nr; };
@@ -13671,13 +13832,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 ents.push_back({e, r, (int32_t) std::min<int64_t>(G, off[(size_t) e] + cnt[(size_t) e] - r)});
         struct Grp { size_t j0, j1; int32_t r0, nr, maxr; int64_t b_at, u_at, uo_at, nu; };
         std::vector<Grp> grps;
+        // PS5 STRATA_PS5_EXPERT_BATCH=N: an FP16 layer's groups hold N experts (their products run grouped, at the group's end)
+        const int bat_n = fp16_l ? strata::prefill::ps5_expert_batch() : 0;
+        const size_t grp_cap = bat_n > 0 ? (size_t) bat_n : (size_t) max_grp_exps;
         for (size_t j = 0; j < ents.size();) {
             Grp gp{};
             gp.j0 = j;
             gp.r0 = ents[j].r0;
             int32_t nr = 0, maxr = 0;
             int n_staged = 0;
-            while (j < ents.size() && j - gp.j0 < (size_t) max_grp_exps && nr + ents[j].nr <= G) {
+            while (j < ents.size() && j - gp.j0 < grp_cap && nr + ents[j].nr <= G) {
                 const bool is_stg = !resident(ents[j].e);
                 if (is_stg && n_staged >= max_grp_staged) break;
                 nr += ents[j].nr;
@@ -13807,6 +13971,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             strata::kernels::q4s_prefill_prep_x(lb.xr, (int) Sn, (int) N, cs);
         }
 #endif
+        int bslot = -1, bat_k = 0;   // PS5 STRATA_PS5_EXPERT_BATCH: the batch ring's slot of the current expert, entries in the open group
+        const uint16_t* bat_xgu[16] = {};
+        const uint16_t* bat_wgu[16] = {};
+        float* bat_ygu[16] = {};
+        const uint16_t* bat_xd[16] = {};
+        const uint16_t* bat_wd[16] = {};
+        float* bat_yd[16] = {};
+        int bat_rows[16] = {};
         // fused: the open group's expert pointers and the staged slots its launch gives back; the super-chunk's rows to int8 once per layer
         const uint8_t* fz_blob[MMQ_GROUP] = {};
         int fz_rel[MMQ_GROUP] = {};
@@ -13920,18 +14092,39 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
             if (fp16_l) {
                 pt.mark(kPfDequant, cs);
+                // PS5 STRATA_PS5_EXPERT_BATCH: each expert of the group dequantized into its own slot of a ring of
+                // bat_n + 1 (a group's first entry may continue the previous group's expert), its products at the group's end
+                const size_t bdq_per = (size_t) kFF2 * N + (size_t) N * kFF;
+                if (bat_n > 0 && lb.bdq == nullptr && j == 0 &&
+                    cudaMalloc((void**) &lb.bdq, (size_t) (bat_n + 1) * bdq_per * sizeof(uint16_t)) != cudaSuccess) {
+                    cudaGetLastError();
+                    lb.bdq = nullptr;   // no room: the per-expert products, as before
+                }
+                // (STRATA_PS5_EXPERT_BATCH_REF=1, a check: the same groups, each expert's products on their own - the same bits)
+                static const bool bat_ref = [] { const char* v = std::getenv("STRATA_PS5_EXPERT_BATCH_REF"); return v && v[0] == '1'; }();
+                const bool batched = bat_n > 0 && lb.bdq != nullptr && !bat_ref;
                 if (j == 0 || ents[j - 1].e != e) {   // the expert's FP16 matrices, once (run_impl's dequant)
-                    dq = (dq + 1) % DQ;
+                    uint16_t* gu_dst;
+                    uint16_t* d_dst;
+                    if (batched) {
+                        bslot = (bslot + 1) % (bat_n + 1);
+                        gu_dst = lb.bdq + (size_t) bslot * bdq_per;
+                        d_dst = gu_dst + (size_t) kFF2 * N;
+                    } else {
+                        dq = (dq + 1) % DQ;
+                        gu_dst = m.dq_gu[dq];
+                        d_dst = m.dq_d[dq];
+                    }
                     if (lay.native) {
                         const auto& f = lay.fmt[(size_t) l];
                         constexpr int kNvfp4 = (int) strata::quant::Type::NVFP4;
                         strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
-                                                           m.dq_gu[dq], cs,
+                                                           gu_dst, cs,
                                                            (f.gu_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) : nullptr);
-                        strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[dq], cs,
+                        strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, d_dst, cs,
                                                         (f.d_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) + 2 : nullptr);
                     } else {
-                        blob_dequant_f16(blob_dev, m.dq_gu[dq], m.dq_d[dq], cs);
+                        blob_dequant_f16(blob_dev, gu_dst, d_dst, cs);
                     }
                     if (stage_of[u] >= 0) {   // the blob is read by the dequant: its ring slot is free
                         cudaEventRecord(m.used[stage_of[u]], cs);
@@ -13941,13 +14134,39 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 }
                 // this entry's rows (group-relative offset o): FP16 inputs, gate/up, SwiGLU, down
                 const int64_t o = ents[j].r0 - gp.r0, nr = ents[j].nr;
-                gather_rows16(lb.mixed_h, d_row_tok + ents[j].r0, m.Xs + o * N, nr, N, cs);
-                pt.mark(kPfGemmGU, cs);
-                m.gemm.f16(m.Xs + o * N, m.dq_gu[dq], m.GU + o * kFF2, nr, kFF2, N);
-                swiglu_interleaved(m.GU + o * kFF2, m.Hh + o * kFF, nr, cs);
-                pt.mark(kPfGemmD, cs);
-                m.gemm.f16(m.Hh + o * kFF, m.dq_d[dq], m.Dm + o * N, nr, N, kFF);
-                if (j + 1 < gp.j1) continue;
+                if (batched) {
+                    const uint16_t* wgu = lb.bdq + (size_t) bslot * bdq_per;
+                    bat_xgu[bat_k] = m.Xs + o * N;
+                    bat_wgu[bat_k] = wgu;
+                    bat_ygu[bat_k] = m.GU + o * kFF2;
+                    bat_xd[bat_k] = m.Hh + o * kFF;
+                    bat_wd[bat_k] = wgu + (size_t) kFF2 * N;
+                    bat_yd[bat_k] = m.Dm + o * N;
+                    bat_rows[bat_k] = (int) nr;
+                    ++bat_k;
+                    if (j + 1 < gp.j1) continue;
+                    gather_rows16(lb.mixed_h, d_row_tok + gp.r0, m.Xs, gp.nr, N, cs);   // the group's rows are contiguous
+                    pt.mark(kPfGemmGU, cs);
+                    if (!strata::prefill::ps5_gemm16_grouped(bat_xgu, bat_wgu, bat_ygu, bat_rows, bat_k, kFF2, N, kFF2, cs)) {
+                        err = "prefill (layer-major): the grouped expert product (STRATA_PS5_EXPERT_BATCH) was not launched";
+                        return false;
+                    }
+                    swiglu_interleaved(m.GU, m.Hh, gp.nr, cs);
+                    pt.mark(kPfGemmD, cs);
+                    if (!strata::prefill::ps5_gemm16_grouped(bat_xd, bat_wd, bat_yd, bat_rows, bat_k, N, kFF, N, cs)) {
+                        err = "prefill (layer-major): the grouped expert product (STRATA_PS5_EXPERT_BATCH) was not launched";
+                        return false;
+                    }
+                    bat_k = 0;
+                } else {
+                    gather_rows16(lb.mixed_h, d_row_tok + ents[j].r0, m.Xs + o * N, nr, N, cs);
+                    pt.mark(kPfGemmGU, cs);
+                    m.gemm.f16(m.Xs + o * N, m.dq_gu[dq], m.GU + o * kFF2, nr, kFF2, N);
+                    swiglu_interleaved(m.GU + o * kFF2, m.Hh + o * kFF, nr, cs);
+                    pt.mark(kPfGemmD, cs);
+                    m.gemm.f16(m.Hh + o * kFF, m.dq_d[dq], m.Dm + o * N, nr, N, kFF);
+                    if (j + 1 < gp.j1) continue;
+                }
                 pt.mark(kPfCombine, cs);
                 moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0,
                                 d_u_w + gp.r0, gp.nu, lb.acc, cs);
@@ -14254,9 +14473,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||
                          (wemb->code_bits != 2 && wemb->code_bits != 4 && wemb->code_bits != 8)))
                         batched = false;
+                    // per sub-chunk: a picture row or a token outside the table takes the per-row path below (the rest of the walk is batched)
                     for (int64_t t = 0; batched && t < T; ++t) {
                         const int64_t tok = tokens[c0 + t];
-                        if (tok < 0 || (wemb && tok >= wemb->ne1)) batched = false;
+                        if ((embd_rows && embd_rows[p0 + t]) || tok < 0 || (wemb && tok >= wemb->ne1)) batched = false;
                         else m.tok_host[(size_t) t] = (int32_t) tok;
                     }
                     if (batched) {
@@ -14265,7 +14485,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             return false;
                         }
                         if (nemb) {
-                            nemb->gather_dev(m.tok_dev, T, m.emb, cs);
+                            if (nemb->staged()) {   // PS5 STRATA_PS5_EMBED_STAGED
+                                if (!nemb->gather_host(m.tok_host.data(), T, m.emb, cs)) { err = "prefill: the embedding rows could not be read"; return false; }
+                            } else {
+                                nemb->gather_dev(m.tok_dev, T, m.emb, cs);
+                            }
                         } else {
                             const auto* codes = (const uint8_t*) wemb->data;
                             const auto* scales = (const float*) (codes + wemb->codes_bytes);
@@ -14277,8 +14501,33 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                   (uint64_t) (wemb->ne0 / wemb->group_elems), m.emb, cs);
                         }
                     }
-                    for (int64_t t = 0; !batched && t < T; ++t)
-                        if (!core::embed_row(*m.wt, g, tokens[c0 + t], m.emb + t * N, cs, err)) return false;
+                    // per row: a run of consecutive picture rows goes up through a pinned slot (run_impl's #1996 path), a text row embeds
+                    for (int64_t t = 0; !batched && t < T;) {
+                        const float* row = embd_rows ? embd_rows[p0 + t] : nullptr;
+                        if (row) {
+                            const int64_t row_bytes = N * 4, run_max = std::max<int64_t>(1, (4 << 20) / row_bytes);
+                            int64_t t1 = t + 1;
+                            while (t1 < T && t1 - t < run_max && embd_rows[p0 + t1]) ++t1;
+                            void* stage = m.up_ring.acquire((size_t) ((t1 - t) * row_bytes));
+                            cudaError_t e = cudaSuccess;
+                            if (stage != nullptr) {
+                                for (int64_t r = t; r < t1; ++r)
+                                    std::memcpy((char*) stage + (size_t) ((r - t) * row_bytes), embd_rows[p0 + r], (size_t) row_bytes);
+                                e = m.up_ring.submit(m.emb + t * N, stage, (size_t) ((t1 - t) * row_bytes), cs);
+                            } else {   // no pinned RAM: row by row from the caller's memory, each waited for
+                                for (int64_t r = t; r < t1 && e == cudaSuccess; ++r)
+                                    e = core::PinnedRing::direct(m.emb + r * N, embd_rows[p0 + r], (size_t) row_bytes, cs);
+                            }
+                            if (e != cudaSuccess) {
+                                err = "prefill: the image embedding upload failed";
+                                return false;
+                            }
+                            t = t1;
+                        } else {
+                            if (!core::embed_row(*m.wt, g, tokens[c0 + t], m.emb + t * N, cs, err)) return false;
+                            ++t;
+                        }
+                    }
                     gr_broadcast(m.emb, m.R, T, cs);
                     if (ple_on && !ple_next.valid())
                         ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, gi, b = ple_buf] {
@@ -14705,6 +14954,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                                  m.Qf, m.attn_h, ZV, T, cs, &qsa_o_bf16);
                             if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                                 m.attn, T, cs)))
+#if defined(STRATA_USE_HIP)   // PS5 STRATA_PS5_PATTN, as run_impl: the same bits; a refusal runs the loop
+                                if (!(strata::kernels::pattn_mode() != 0 &&
+                                      strata::kernels::qsa_pattn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch,
+                                                                       (uint64_t) m.attn_batch *
+                                                                           strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s),
+                                                                       m.attn, T, cs)))
+#endif
                                 for (int64_t q0 = 0; q0 < T; q0 += m.attn_batch) {
                                     const int64_t nb = std::min(m.attn_batch, T - q0);
                                     strata::kernels::qsa_decode_attn_batch(m.q + q0 * kQW, pools, m.sel_ids + q0 * m.cap,
@@ -15009,6 +15265,17 @@ bool Prefill::drain_pipeline(std::string& err) {
             ok = false;
         }
     }
+    if (send_run_.valid()) {   // POOL, pipelined: the last send (its receive above waited for it, unless one failed first)
+        if (!send_run_.get() && ok) {
+            err = send_err_;
+            ok = false;
+        }
+        send_run_ = {};
+    }
+    if (!ok && remote_abort) {   // POOL: chunks that went out may still have replies on the way
+        std::string abort_err;
+        if (!remote_abort(abort_err)) err += "; and the pool link did not recover: " + abort_err;
+    }
 
     if (next_ != nullptr) {
         std::string tail_err;
@@ -15178,6 +15445,12 @@ bool Prefill::reserve_uploads(int64_t T) {
 }
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, bool allow_cached_images) {
+    // PS5 STRATA_PS5_STAGE_GROW: RAM back for the prompt, and no growing until it is read
+    struct Ps5Prompt {
+        core::ExpertSource* s;
+        ~Ps5Prompt() { if (s != nullptr) s->ps5_prompt_end(); }
+    } ps5_prompt{impl_ ? impl_->src : nullptr};
+    if (ps5_prompt.s != nullptr) ps5_prompt.s->ps5_prompt_begin(n);
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     (void) strata::kernels::qsa_two_pass_on();   // HIP: a set STRATA_SELECT_TWO_PASS says once it is not used
 #endif

@@ -332,6 +332,12 @@ void vmm_chunk_free(VmmChunk h) {
     if (h != 0 && api().ok) (void) hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h);
 }
 
+// PS5 debug (STRATA_VMM_TRACE=1): every reserve, map and unmap of a chunk on stderr, to place a GPU page fault's address
+static bool vmm_trace() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_VMM_TRACE"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+
 bool VmmRange::reserve(uint64_t bytes) {
     release();
     const Api& a = api();
@@ -341,6 +347,7 @@ bool VmmRange::reserve(uint64_t bytes) {
     if (const hipError_t e = hipMemAddressReserve(&p, (size_t) (n * a.gran), (size_t) a.gran, nullptr, 0); e != hipSuccess) { fail("hipMemAddressReserve", e); return false; }
     base_ = (unsigned long long) (uintptr_t) p;
     h_.assign((size_t) n, 0);
+    if (vmm_trace()) std::fprintf(stderr, "vmm trace: reserve [%#llx, %#llx) %lld chunks\n", base_, base_ + n * a.gran, (long long) n);
     return true;
 }
 
@@ -368,6 +375,8 @@ bool VmmRange::map_one(int64_t i, VmmChunk h) {
         return false;
     }
     h_[(size_t) i] = h;
+    if (vmm_trace()) std::fprintf(stderr, "vmm trace: map %#llx (range %#llx chunk %lld) handle %#llx\n",
+                                  base_ + (unsigned long long) i * a.gran, base_, (long long) i, (unsigned long long) h);
     return true;
 }
 
@@ -410,9 +419,15 @@ VmmChunk VmmRange::unmap(int64_t i) {
     if (!mapped(i)) return 0;
     const Api& a = api();
     const VmmChunk h = h_[(size_t) i];
-    if (hipMemUnmap((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != hipSuccess) { (void) hipGetLastError(); return 0; }
+    if (hipMemUnmap((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != hipSuccess) {
+        (void) hipGetLastError();
+        if (vmm_trace()) std::fprintf(stderr, "vmm trace: UNMAP FAILED %#llx (range %#llx chunk %lld)\n", base_ + (unsigned long long) i * a.gran, base_, (long long) i);
+        return 0;
+    }
     h_[(size_t) i] = 0;
     g_hip_vmm_tlb_dirty.store(true, std::memory_order_release);
+    if (vmm_trace()) std::fprintf(stderr, "vmm trace: unmap %#llx (range %#llx chunk %lld) handle %#llx\n",
+                                  base_ + (unsigned long long) i * a.gran, base_, (long long) i, (unsigned long long) h);
     return h;
 }
 }  // namespace strata::core

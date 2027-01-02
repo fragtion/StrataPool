@@ -2,6 +2,8 @@
 #include "strata/prefill/gemm.hpp"
 #if !defined(__HIPCC__)
 #include "dense_dp4a.cuh"
+#else
+#include "ps5_gemm16.cuh"   // PS5 STRATA_PS5_GEMM: the RDNA1 prompt GEMM
 #endif
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
@@ -1879,6 +1881,12 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
+#if defined(__HIPCC__)
+    // PS5 (opt-in STRATA_PS5_GEMM=1): the BF16 weights widened exactly in the same kernel (X BF16, or FP16 with x_f16)
+    if (ps5g::on() && ldx == 0 && !f16_io_ && T >= ps5g::min_t() && (beta == 0.0f || beta == 1.0f) &&
+        ps5g::gemm16(X, W, Y, T, N, K, ldy, beta == 1.0f, (hipStream_t) stream_, !x_f16, true))
+        return;
+#endif
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before
     // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
@@ -2066,6 +2074,27 @@ bool Gemm::bf16_mxfp8_prequant(const uint8_t* X_fp8, const uint8_t* X_sf, const 
 #endif
 }
 
+int ps5_expert_batch() {
+#if defined(__HIPCC__)
+    return ps5g::expert_batch();
+#else
+    return 0;
+#endif
+}
+
+bool ps5_gemm16_grouped(const uint16_t* const* x, const uint16_t* const* w, float* const* y, const int* rows, int n, int64_t N,
+                        int64_t K, int64_t ldy, void* stream) {
+#if defined(__HIPCC__)
+    if (n <= 0 || n > ps5g::kGroupMax) return false;
+    ps5g::Grouped g{};
+    for (int i = 0; i < n; ++i) { g.x[i] = x[i]; g.w[i] = w[i]; g.y[i] = y[i]; g.rows[i] = rows[i]; }
+    return ps5g::gemm16_grouped(g, n, N, K, ldy, (hipStream_t) stream);
+#else
+    (void) x; (void) w; (void) y; (void) rows; (void) n; (void) N; (void) K; (void) ldy; (void) stream;
+    return false;
+#endif
+}
+
 void* Gemm::make_f16_handle(void* stream) {
     cublasHandle_t h = nullptr;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return nullptr;
@@ -2112,6 +2141,10 @@ void Gemm::f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, i
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
 #if defined(__HIPCC__)
+    // PS5 (opt-in STRATA_PS5_GEMM=1): gfx1013 has no tuned rocBLAS kernels (~2.5 TFLOP/s); this one runs 5.9-6.6 on the dense shapes
+    if (ps5g::on() && T >= ps5g::min_t() && (beta == 0.0f || beta == 1.0f) &&
+        ps5g::gemm16(X, W, Y, T, N, K, ldy, beta == 1.0f, (hipStream_t) stream_, false, false))
+        return;
     if (!f16_io_ && r9700_gemm::try_launch<false>(X, K, W, Y, ldy, T, N, K, beta, stream_)) return;
 #endif
 #ifdef STRATA_USE_HIP

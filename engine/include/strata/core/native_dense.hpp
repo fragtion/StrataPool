@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -24,9 +25,11 @@ public:
     /// split's stage holds its own layers' projections, not the whole model's); the others keep data == nullptr.
     /// With defer_packed == true (A13 / #11588), duplicate packed decode copies (Q8_0/Q6_K/Q4_K/Q5_K/IQ4_XS) are
     /// deferred until materialize_packed_decode() runs after the expert cache is sized.
+    /// `skip`: names not to upload (POOL: the layers another PC runs, and a worker's embedding and head); they are
+    /// still validated.
     bool load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
               bool include_ple_key = false, int64_t layer_lo = 0, int64_t layer_hi = -1,
-              bool defer_packed = false);
+              bool defer_packed = false, const std::set<std::string>* skip = nullptr);
     /// A13 (#11588): materialize deferred duplicate packed decode matrices only when all experts fit in VRAM
     /// (with reserve headroom). Best-effort: never fails startup if an allocation is declined.
     void materialize_packed_decode(bool all_experts_resident, uint64_t reserve_bytes);
@@ -42,6 +45,9 @@ public:
     /// Layer split: load only blocks [lb, le) (every other `blk.N.` projection belongs to another GPU's stage; the
     /// PLE tensors are loaded everywhere).  Process-wide, read by the next `load`; (-1, -1) = all layers.
     static void set_layer_range(int lb, int le);
+    /// POOL: the device bytes `load` would upload for each served name (to price a node's layer range).
+    static bool served_bytes(const std::vector<std::string>& shards, bool include_ple_key,
+                             std::map<std::string, uint64_t>& out, std::string& err);
 #ifdef STRATA_Q4_LITE
     /// TP=2 (q4_lite): shard GDN/QSA/shared-expert projections across 2 GPUs (-1 = disabled, 0 or 1 = rank).
     static void set_tp2_rank(int rank);

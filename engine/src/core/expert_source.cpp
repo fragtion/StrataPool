@@ -32,6 +32,9 @@
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <cuda_runtime.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>   // PS5 STRATA_PS5_STAGE_NC: _mm_clflushopt
+#endif
 #ifndef _WIN32
 #include <signal.h>
 #include <unistd.h>
@@ -77,6 +80,9 @@
 #include <mach/mach.h>   // host_statistics64: the available memory
 #endif
 #include <sys/mman.h>
+#if defined(__GLIBC__)
+#include <malloc.h>   // PS5: malloc_trim
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -122,6 +128,130 @@ static bool arena_pid_alive(uint64_t pid) {
 
 namespace strata::core {
 
+// PS5 (STRATA_PS5_STAGE_NC=1): the pinned stage buffers as NON-COHERENT (coarse-grained) host memory.  On the PS5's APU
+// the GPU's scattered reads of coherent (snooped) pinned memory run at about half speed, and STRATA_PS5_STAGE_PCIE has the
+// GPU compute file-tier experts straight from these buffers.  An O_DIRECT read lands in RAM (DMA, no CPU cache lines);
+// a CPU copy into a buffer (the fallback) is written back from the CPU's caches before the buffer is published.
+static bool ps5_stage_nc() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PS5_STAGE_NC"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
+static cudaError_t ps5_host_alloc(void** p, size_t bytes, bool nc) {
+#if defined(STRATA_USE_HIP)
+    if (nc) return hipHostMalloc(p, bytes, hipHostMallocNonCoherent | hipHostMallocMapped | hipHostMallocPortable);
+#endif
+    (void) nc;
+    return cudaHostAlloc(p, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+}
+#if defined(__x86_64__) || defined(_M_X64)
+#if !defined(_MSC_VER)
+__attribute__((target("clflushopt")))
+#endif
+static void ps5_flush_cpu(const void* p, size_t n) {
+    if (p == nullptr || n == 0) return;
+    const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 63, b = (uintptr_t) p + n;
+    for (uintptr_t x = a; x < b; x += 64) _mm_clflushopt((void*) x);
+    _mm_sfence();
+}
+#else
+static void ps5_flush_cpu(const void* p, size_t n) { (void) p; (void) n; }
+#endif
+// PS5 (STRATA_PS5_PC_COPY=1): a blob the page cache holds is copied from the mapping (streaming stores: nothing stays in
+// the CPU's caches for the non-coherent stage buffers) instead of read from the drive - an O_DIRECT read goes to the drive
+// even when every page is cached, and the prompt path's mapped reads leave experts there.  =2: count only.
+static int ps5_pc_copy() {
+    static const int v = [] { const char* e = std::getenv("STRATA_PS5_PC_COPY"); return e != nullptr ? std::atoi(e) : 0; }();
+    return v;
+}
+struct Ps5PcStats {
+    std::atomic<uint64_t> hit{0}, hit_bytes{0}, miss{0}, miss_bytes{0}, copy_us{0};
+    ~Ps5PcStats() {
+        if (ps5_pc_copy() == 0) return;
+        const uint64_t h = hit.load(), m = miss.load();
+        std::fprintf(stderr, "strata PS5 page-cache copy: %llu of %llu blobs held by the page cache (%.1f MB copied in %.1f ms, %.1f MB read)%s\n",
+                     (unsigned long long) h, (unsigned long long) (h + m), (double) hit_bytes.load() / 1e6,
+                     (double) copy_us.load() / 1e3, (double) miss_bytes.load() / 1e6, ps5_pc_copy() == 2 ? " - counted only" : "");
+    }
+};
+static Ps5PcStats g_ps5_pc;
+// PS5 STRATA_PS5_PLAN_STATS=1 (measurement only): the host's time from a layer's doorbell work to flag A (the plan) and the
+// part of it ps5_stage_begin takes
+struct Ps5PlanStats {
+    std::atomic<uint64_t> n{0}, to_publish_us{0}, stage_begin_us{0}, sb_wait_ns{0}, sb_claim_ns{0}, sb_dev_ns{0}, sb_calls{0};
+    std::atomic<uint64_t> cl_n{0}, cl_scan_ns{0}, cl_fence_ns{0}, cl_fence_n{0}, cl_lock_ns{0};
+    static bool on() { static const bool v = [] { const char* e = std::getenv("STRATA_PS5_PLAN_STATS"); return e != nullptr && e[0] == '1'; }(); return v; }
+    ~Ps5PlanStats() {
+        if (!on() || n.load() == 0) return;
+        std::fprintf(stderr, "strata PS5 plan stats: %llu layers, %.1f us from dispatch to flag A, %.1f us of it in ps5_stage_begin; "
+                     "per stage_begin call (%llu): wait %.1f us, claims %.1f us, device pointers %.1f us\n",
+                     (unsigned long long) n.load(), (double) to_publish_us.load() / (double) n.load(), (double) stage_begin_us.load() / (double) n.load(),
+                     (unsigned long long) sb_calls.load(), sb_wait_ns.load() / 1e3 / std::max<double>(1, (double) sb_calls.load()),
+                     sb_claim_ns.load() / 1e3 / std::max<double>(1, (double) sb_calls.load()), sb_dev_ns.load() / 1e3 / std::max<double>(1, (double) sb_calls.load()));
+        std::fprintf(stderr, "strata PS5 claim stats: %llu evicting claims, scan %.2f us, fence %.2f us (%llu queries), claim_todo lock wait %.2f us a call\n",
+                     (unsigned long long) cl_n.load(), cl_scan_ns.load() / 1e3 / std::max<double>(1, (double) cl_n.load()),
+                     cl_fence_ns.load() / 1e3 / std::max<double>(1, (double) cl_n.load()), (unsigned long long) cl_fence_n.load(),
+                     cl_lock_ns.load() / 1e3 / std::max<double>(1, (double) sb_calls.load()));
+    }
+};
+static Ps5PlanStats g_ps5_plan;
+// PS5: fresh anonymous pages / back to the system (the switches that use them are for Linux; elsewhere nothing is mapped)
+static void* ps5_map_pages(size_t n) {
+#if !defined(_WIN32)
+    void* q = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return q == MAP_FAILED ? nullptr : q;
+#else
+    (void) n;
+    return nullptr;
+#endif
+}
+static void ps5_unmap_pages(void* p, size_t n) {
+#if !defined(_WIN32)
+    (void) munmap(p, n);
+#else
+    (void) p; (void) n;
+#endif
+}
+static void ps5_copy_nt(uint8_t* dst, const uint8_t* src, size_t n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (((uintptr_t) dst & 15) == 0) {
+        size_t i = 0;
+        for (; i + 64 <= n; i += 64) {
+            const __m128i a = _mm_loadu_si128((const __m128i*) (src + i)), b = _mm_loadu_si128((const __m128i*) (src + i + 16));
+            const __m128i c = _mm_loadu_si128((const __m128i*) (src + i + 32)), d = _mm_loadu_si128((const __m128i*) (src + i + 48));
+            _mm_stream_si128((__m128i*) (dst + i), a);
+            _mm_stream_si128((__m128i*) (dst + i + 16), b);
+            _mm_stream_si128((__m128i*) (dst + i + 32), c);
+            _mm_stream_si128((__m128i*) (dst + i + 48), d);
+        }
+        _mm_sfence();
+        if (i < n) {
+            std::memcpy(dst + i, src + i, n - i);
+            ps5_flush_cpu(dst + i, n - i);
+        }
+        return;
+    }
+#endif
+    std::memcpy(dst, src, n);
+    ps5_flush_cpu(dst, n);
+}
+// every page of [p, p + n) in the page cache (mincore)
+static bool ps5_all_cached(const uint8_t* p, size_t n) {
+#if defined(__linux__)
+    const uintptr_t pg = 4096, a = (uintptr_t) p & ~(pg - 1), b = ((uintptr_t) p + n + pg - 1) & ~(pg - 1);
+    const size_t np = (size_t) ((b - a) / pg);
+    thread_local std::vector<unsigned char> v;
+    v.resize(np);
+    if (mincore((void*) a, (size_t) (b - a), v.data()) != 0) return false;
+    for (unsigned char c : v)
+        if ((c & 1) == 0) return false;
+    return true;
+#else
+    (void) p; (void) n;
+    return false;
+#endif
+}
+
+
 namespace detail {
 
 bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64_t& bytes) {
@@ -147,6 +277,31 @@ uint64_t clamp_resident_budget(uint64_t requested, uint64_t physical, uint64_t c
     if (requested <= room) return requested;
     const uint64_t margin = 256ull << 20;
     return room > margin ? room - margin : 0;
+}
+
+bool try_resident_allocation(const ResidentAttempt& attempt, const std::function<bool(HostMemory&)>& read_memory,
+                             uint64_t headroom, std::string& err) {
+    err.clear();
+    uint64_t failed_bytes = 0;
+    if (attempt(nullptr, failed_bytes, err)) return true;
+    if (failed_bytes == 0 || !read_memory) return false;
+    ResidentRetry retry;
+    if (!read_memory(retry.memory)) return false;
+    retry.limit = clamp_resident_budget(failed_bytes, retry.memory.available, retry.memory.commit, headroom);
+    if (retry.limit == 0 || retry.limit >= failed_bytes) return false;
+
+    const std::string first_error = err;
+    std::fprintf(stderr, "FileExpertSource: initial allocation failed (%s); retrying with at most %.2f GiB "
+                         "(available RAM %.2f GiB, commit %.2f GiB, %.0f GiB headroom)\n",
+                 first_error.c_str(), (double) retry.limit / 1073741824.0,
+                 (double) retry.memory.available / 1073741824.0, (double) retry.memory.commit / 1073741824.0,
+                 (double) headroom / 1073741824.0);
+    std::fflush(stderr);
+    failed_bytes = 0;
+    err.clear();
+    if (attempt(&retry, failed_bytes, err)) return true;
+    err = first_error + "; smaller retry failed: " + err;
+    return false;
 }
 
 uint64_t clamp_budget_to_shared_segment(uint64_t budget, uint64_t segment_left, uint64_t reserve) {
@@ -1359,6 +1514,7 @@ void FileExpertSource::io_window_tick() {
 // the queue's fill against the window budget (a busy drive takes only the surer guesses); the window's speculative bytes
 // stay within the budget; each job carries the layer clock by which it must have started (else the worker drops it).
 void FileExpertSource::warm_scored(int64_t layer, const int64_t* experts, const float* conf, int64_t n, int ahead) {
+    if (ps5_ahead_n() > 0 && !direct_.empty()) { ps5_ahead_submit(layer, experts, conf, n, ahead); return; }
     if (!io_sched_ || !io_pf_ || !direct_.empty() || !io_ahead_ || !gate_open()) { warm(layer, experts, n); return; }
     if (n <= 0 || layer < 0 || layer >= n_layers_) return;
     const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
@@ -1389,6 +1545,146 @@ void FileExpertSource::warm_scored(int64_t layer, const int64_t* experts, const 
         }
     }
     if (any) io_cv_.notify_all();
+}
+
+// ---- PS5 (STRATA_PS5_DIRECT_AHEAD=N): the unbuffered read-ahead.  The router look-ahead predicts the next layer's
+// experts on its thread while this layer's misses are read; up to N of the predicted ones that live only in the files
+// (not in VRAM, not in the RAM copy), the surest first (STRATA_PS5_DIRECT_AHEAD_MINCONF, default 0.5: a token's top 6 of
+// 10), are claimed as stage buffers and read with O_DIRECT by one thread - after the current layer's own reads have
+// landed, so the GPU never waits behind a guess.  The layer that asks for one finds it staged (or waits for its read)
+// instead of reading it again.  A prediction whose layer has begun is dropped (late).  Read-ahead only: what `blob`
+// returns is the same bytes.  Unset: off.
+int FileExpertSource::ps5_ahead_n() {
+    static const int n = [] { const char* v = std::getenv("STRATA_PS5_DIRECT_AHEAD"); return v != nullptr ? std::clamp(std::atoi(v), 0, 16) : 0; }();
+    return n;
+}
+
+void FileExpertSource::ps5_ahead_submit(int64_t layer, const int64_t* experts, const float* conf, int64_t n, int ahead) {
+    ps5_ah_calls_.fetch_add(1, std::memory_order_relaxed);
+    if (ahead != 1) { ps5_ah_deeper_.fetch_add(1, std::memory_order_relaxed); return; }   // the next layer only
+    if (n <= 0 || layer < 0 || layer >= n_layers_ || stage_blob_ == 0) return;
+    static const float minc = [] { const char* v = std::getenv("STRATA_PS5_DIRECT_AHEAD_MINCONF"); return v != nullptr ? (float) std::atof(v) : 0.5f; }();
+    std::vector<Ps5AheadJob> jobs;
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t e = experts[i];
+        if (e < 0 || e >= n_expert_) continue;
+        const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+        ps5_ah_seen_.fetch_add(1, std::memory_order_relaxed);
+        if ((complement_ready_ && resident_blob(index) != nullptr) || (!override_.empty() && override_[index] != nullptr)) {
+            ps5_ah_ram_.fetch_add(1, std::memory_order_relaxed);   // in the RAM copy
+            continue;
+        }
+        const float c = conf != nullptr ? conf[i] : 1.0f;
+        if (c < minc) { ps5_ah_lowconf_.fetch_add(1, std::memory_order_relaxed); continue; }
+        jobs.push_back({(int32_t) layer, (int32_t) e, c, 0});
+    }
+    if (jobs.empty()) return;
+    std::stable_sort(jobs.begin(), jobs.end(), [](const Ps5AheadJob& a, const Ps5AheadJob& b) { return a.conf > b.conf; });
+    if ((int) jobs.size() > ps5_ahead_n()) {
+        ps5_ah_cut_.fetch_add(jobs.size() - (size_t) ps5_ahead_n(), std::memory_order_relaxed);
+        jobs.resize((size_t) ps5_ahead_n());
+    }
+    uint64_t deadline;
+    {
+        std::lock_guard<std::mutex> lk(stage_mu_);
+        if (last_layer_ >= layer) { ps5_ahead_late_.fetch_add(jobs.size(), std::memory_order_relaxed); return; }   // begun
+        deadline = epoch_ + (uint64_t) (layer - std::max<int64_t>(last_layer_, -1));   // the epoch at which `layer` begins
+    }
+    for (Ps5AheadJob& j : jobs) j.deadline = deadline;
+    {
+        std::lock_guard<std::mutex> lk(ps5_ahead_mu_);
+        if (!ps5_ahead_th_.joinable() && !ps5_ahead_quit_) {
+            ps5_ahead_th_ = std::thread([this] { ps5_ahead_worker(); });
+            std::fprintf(stderr, "strata PS5: unbuffered read-ahead on: up to %d predicted experts of the next layer, confidence >= %.2f "
+                                 "(STRATA_PS5_DIRECT_AHEAD)\n", ps5_ahead_n(), (double) minc);
+        }
+        ps5_ahead_q_ = std::move(jobs);   // the newest prediction replaces an older one that has not started (its layer is past)
+    }
+    ps5_ahead_cv_.notify_one();
+}
+
+void FileExpertSource::ps5_ahead_worker() {
+    strata::platform::name_this_thread("strata-ahead");
+    std::vector<Ps5AheadJob> jobs;
+    std::vector<Fill> todo;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(ps5_ahead_mu_);
+            ps5_ahead_cv_.wait(lk, [&] { return ps5_ahead_quit_ || !ps5_ahead_q_.empty(); });
+            if (ps5_ahead_quit_) return;
+            jobs.swap(ps5_ahead_q_);
+            ps5_ahead_q_.clear();
+        }
+        // the current layer's own reads first: they are what the GPU waits for (STRATA_PS5_DIRECT_AHEAD_CONCURRENT=1: not -
+        // the drive serves both queues at once: 3.3 GB/s with one read in flight, 6.6 with four, PS5 blobread)
+        static const bool ahead_conc = [] { const char* v = std::getenv("STRATA_PS5_DIRECT_AHEAD_CONCURRENT"); return v != nullptr && v[0] == '1'; }();
+        while (!ahead_conc && ps5_demand_busy_.load(std::memory_order_acquire) > 0) {
+            {
+                std::lock_guard<std::mutex> lk(ps5_ahead_mu_);
+                if (ps5_ahead_quit_) return;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
+        todo.clear();
+        {
+            std::lock_guard<std::mutex> lk(stage_mu_);
+            for (const Ps5AheadJob& j : jobs) {
+                if (epoch_ >= j.deadline) { ps5_ahead_late_.fetch_add(1, std::memory_order_relaxed); continue; }
+                size_t v = 0;
+                bool fill = false;
+                if (claim_stage((int64_t) j.layer * n_expert_ + j.expert, v, fill, /*ahead=*/true) || !fill) continue;
+                stage_pf_[v] = 1;
+                todo.push_back({v, j.layer, j.expert, stage_buf_[v].get()});
+            }
+        }
+        if (todo.empty()) continue;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (size_t at = 0; at < todo.size(); at += 16) {
+            const size_t k = std::min<size_t>(16, todo.size() - at);
+            const bool ok = read_direct(todo.data() + at, k);
+            {
+                std::lock_guard<std::mutex> lk(stage_mu_);
+                for (size_t i = at; i < at + k; ++i) {
+                    const size_t v = todo[i].v;
+                    stage_busy_[v] = 0;
+                    if (!ok) {   // a failed read: the layer reads it itself
+                        stage_pf_[v] = 0;
+                        stage_of_.erase(stage_key_[v]);
+                        stage_key_[v] = -1;
+                    }
+                }
+            }
+            stage_cv_.notify_all();
+            if (ok) ps5_ahead_read_.fetch_add(k, std::memory_order_relaxed);
+        }
+        ps5_ahead_batches_.fetch_add(1, std::memory_order_relaxed);
+        ps5_ahead_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                                std::memory_order_relaxed);
+    }
+}
+
+void FileExpertSource::ps5_ahead_stop() {
+    {
+        std::lock_guard<std::mutex> lk(ps5_ahead_mu_);
+        ps5_ahead_quit_ = true;
+        ps5_ahead_q_.clear();
+    }
+    ps5_ahead_cv_.notify_all();
+    if (ps5_ahead_th_.joinable()) ps5_ahead_th_.join();
+    std::lock_guard<std::mutex> lk(ps5_ahead_mu_);
+    ps5_ahead_quit_ = false;   // close() runs at setup too (the file tier is reopened): the next prediction starts it again
+}
+
+FileExpertSource::Ps5AheadCounters FileExpertSource::ps5_ahead_counters() const {
+    Ps5AheadCounters c;
+    c.read = ps5_ahead_read_.load(std::memory_order_relaxed);
+    c.used = io_pf_used_.load(std::memory_order_relaxed);
+    c.late = ps5_ahead_late_.load(std::memory_order_relaxed);
+    c.batches = ps5_ahead_batches_.load(std::memory_order_relaxed);
+    c.busy_ms = (double) ps5_ahead_us_.load(std::memory_order_relaxed) / 1e3;
+    c.calls = ps5_ah_calls_.load(); c.deeper = ps5_ah_deeper_.load(); c.seen = ps5_ah_seen_.load();
+    c.ram = ps5_ah_ram_.load(); c.lowconf = ps5_ah_lowconf_.load(); c.cut = ps5_ah_cut_.load();
+    return c;
 }
 
 void FileExpertSource::set_io_prefetch(bool on, int threads) {
@@ -1588,6 +1884,7 @@ void FileExpertSource::io_worker() {
         if (ok && !hit) file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
 #else
         const bool ok = copy_from_files(layer, expert, dst);
+        if (ok && ps5_stage_nc()) ps5_flush_cpu(dst, (size_t) layer_blob_bytes_[(size_t) layer]);
         io_pf_blobs_.fetch_add(1, std::memory_order_relaxed);
         if (ok) file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
 #endif
@@ -1822,8 +2119,16 @@ void FileExpertSource::close() {
 #if defined(STRATA_Q4_LITE)
     if (fcache_ != nullptr) { fcache_->close(); delete fcache_; fcache_ = nullptr; }
 #endif
+    ps5_ahead_stop();
+    ps5_sp_stop();
+    ps5_grow_stop();
     inputs_.clear();
-    if (complement_arena_ != nullptr) {
+    if (complement_arena_ != nullptr && ps5_tail_cut_ > 0) {   // PS5: the base and each part are registered separately
+        (void) cudaHostUnregister(complement_arena_);
+        for (size_t i = 0; i < ps5_part_lo_.size(); ++i)
+            if (!ps5_part_out_[i]) (void) cudaHostUnregister((uint8_t*) complement_arena_ + ps5_part_lo_[i]);
+        std::free(complement_arena_);
+    } else if (complement_arena_ != nullptr) {
         if (complement_pinned_ && !complement_registered_) (void) cudaFreeHost(complement_arena_);
         else {
             if (complement_registered_) (void) cudaHostUnregister(complement_arena_);
@@ -1894,6 +2199,7 @@ void FileExpertSource::close() {
         if (!stage_ev_.empty()) (void) cudaDeviceSynchronize();
         stage_free_events();
         stage_buf_.clear();
+        stage_dev_.clear();
         stage_key_.clear();
         stage_epoch_.clear();
         stage_used_.clear();
@@ -2367,9 +2673,523 @@ void FileExpertSource::verify_blob(int64_t layer, int64_t expert, const uint8_t*
 // copy is truly asynchronous, so a recycled stage buffer can be overwritten before its copy finishes.  Off until that is fixed.
 #define STAGE_PIN_DEFAULT 0
 constexpr uint64_t kStagePinFloor = 3ull << 30;   // RAM left available after a pinned stage buffer
+// PS5: the grower's buffers come from mmap, not malloc: glibc keeps freed blocks of this size (its mmap threshold rises
+// with the first one freed), so a trimmed pool never reached MemAvailable (measured: 995 MiB "given back", ~0 MiB freed).
+// All grown buffers have the same size (the stage blob, set once by the grower).
+static std::atomic<size_t> g_ps5_grow_map_bytes{0};
+
+// PS5: a given-back part comes back only while MemAvailable stays above STRATA_PS5_RAM_RESTORE_MIB (default 900, the grower's
+// keep) after it - or above the K/V's reserve (ps5_kv_reserve) around a long prompt or while the K/V holds parts.
+static uint64_t ps5_restore_keep() {
+    static const uint64_t k = [] { const char* v = std::getenv("STRATA_PS5_RAM_RESTORE_MIB"); return (uint64_t) (v != nullptr ? std::max(0, std::atoi(v)) : 900) << 20; }();
+    return k;
+}
+// PS5: the RAM kept beside a prompt-size K/V growth (its prompt's own buffers come after it): STRATA_PS5_KV_RESERVE_MIB
+// (default 2400); beside the decode's small growth steps (under 256 MiB) the grower's keep is enough.
+static uint64_t ps5_kv_reserve() {
+    static const uint64_t r = [] { const char* v = std::getenv("STRATA_PS5_KV_RESERVE_MIB"); return (uint64_t) (v != nullptr ? std::max(0, std::atoi(v)) : 2400) << 20; }();
+    return r;
+}
+
+
 void FileExpertSource::StageBufFree::operator()(uint8_t* p) const noexcept {
-    if (pinned) (void) cudaFreeHost(p);
+    if (registered) {
+        (void) cudaHostUnregister(p);
+        const size_t mb = g_ps5_grow_map_bytes.load(std::memory_order_acquire);
+        if (mb > 0) ps5_unmap_pages(p, mb);
+        else std::free(p);
+        (void) cudaGetLastError();
+    } else if (pinned) (void) cudaFreeHost(p);
     else delete[] p;
+}
+
+// ---- PS5 (STRATA_PS5_STAGE_GROW=N): the stage pool is an LRU cache of the file tier (a blob is read again only once
+// its buffer went to another); 256 buffers hold ~4 decode windows of misses.  While the decode reads, the pool may grow to
+// N buffers - page-locked with cudaHostRegister on malloc'd pages (userptr: no TTM pages, so the kernel's GPU-memory
+// limit is not approached) - as long as MemAvailable stays above STRATA_PS5_STAGE_KEEP_MIB (default 900).  A prompt of
+// STRATA_PS5_STAGE_TRIM_TOKENS (default 1024) or more gives the grown buffers back first (ps5_prompt_begin): its own
+// buffers need that RAM.  The same bytes in a larger cache: no output changes.
+static size_t ps5_stage_grow_n() {
+    static const size_t n = [] { const char* v = std::getenv("STRATA_PS5_STAGE_GROW"); return v != nullptr ? (size_t) std::max(0, std::atoi(v)) : (size_t) 0; }();
+    return n;
+}
+void FileExpertSource::ps5_prompt_end() {
+    if (ps5_stage_grow_n() == 0) return;
+    ps5_prompts_.fetch_sub(1, std::memory_order_acq_rel);
+}
+void FileExpertSource::ps5_prompt_begin(int64_t n_tokens) {
+    if (ps5_stage_grow_n() == 0) return;
+    // (a prompt never grows the pool: its own buffers take RAM while it is read - a 35K prompt with the pool growing meanwhile
+    //  left 290 MiB available and the logits went non-finite)
+    ps5_prompts_.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lk(stage_mu_);
+        ps5_grow_active_ = false;
+    }
+    static const int64_t trim_at = [] { const char* v = std::getenv("STRATA_PS5_STAGE_TRIM_TOKENS"); return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) 1024; }();
+    if (ps5_tail_released_ && !ps5_room_held_)
+        ps5_restore_parts(ps5_kv_wants_ || n_tokens >= 1024 ? ps5_kv_reserve() : ps5_restore_keep(), ps5_part_lo_.size(),
+                          "a prompt begins with RAM to spare");
+    const bool valve = ps5_trim_wanted_.exchange(false, std::memory_order_acq_rel);   // the valve fired during the last decode
+    if (n_tokens < trim_at && !valve) {   // a short prompt keeps the grown pool, unless RAM ran low meanwhile (a prompt cache saved, ...)
+        static const uint64_t keep = [] { const char* e = std::getenv("STRATA_PS5_STAGE_KEEP_MIB"); return (uint64_t) (e != nullptr ? std::max(0, std::atoi(e)) : 900) << 20; }();
+        uint64_t avail = 0;
+        if (!available_memory_bytes(avail) || avail >= keep) return;
+    }
+    size_t base = 0, before = 0;
+    std::vector<uint8_t*> spare;
+    {
+        std::unique_lock<std::mutex> lk(stage_mu_);
+        ps5_grow_active_ = false;   // no growing during the prompt; the next decode claim starts it again
+        ps5_grow_cv_.wait(lk, [&] { return !ps5_grow_busy_; });   // (a registration in progress lands first)
+        spare.swap(ps5_grow_free_);
+        ps5_grow_dev_.clear();
+        base = ps5_stage_base_;
+        before = stage_buf_.size();
+    }
+    const StageBufFree reg{true, true};
+    for (uint8_t* p : spare) reg(p);
+    if (base == 0 || before <= base) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const size_t freed = ps5_trim_stage_pool(base);
+    std::fprintf(stderr, "strata PS5: a %lld-token prompt: the stage pool gave back %zu of its %zu buffers (%.0f MiB, %.0f ms)%s\n",
+                 (long long) n_tokens, freed, before, (double) freed * (double) stage_blob_ / 1048576.0,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                 freed == 0 ? ": one was busy, kept" : "");
+}
+
+// PS5 STRATA_PS5_RAM_TAIL_MIB / _PARTS: how much of the RAM tier's tail may be given back (0: off), in how many parts, and
+// where they start: part j starts at the first page-aligned blob start at or after bytes - want + j * want / parts.
+static uint64_t ps5_tail_want_bytes() {
+    static const uint64_t w = [] { const char* v = std::getenv("STRATA_PS5_RAM_TAIL_MIB"); return (uint64_t) (v != nullptr ? std::max(0, std::atoi(v)) : 0) << 20; }();
+    return w;
+}
+static std::vector<uint64_t> ps5_tail_pick_cuts(const std::vector<uint64_t>& offsets, uint64_t bytes) {
+    static const int parts = [] { const char* v = std::getenv("STRATA_PS5_RAM_TAIL_PARTS"); return v != nullptr ? std::max(1, std::min(16, std::atoi(v))) : 1; }();
+    const uint64_t want = ps5_tail_want_bytes();
+    std::vector<uint64_t> cuts;
+    if (want == 0 || want >= bytes) return cuts;
+    std::vector<uint64_t> starts;
+    for (const uint64_t off : offsets)
+        if (off != detail::kNoCacheComplement && off % 4096 == 0) starts.push_back(off);
+    std::sort(starts.begin(), starts.end());
+    for (int j = 0; j < parts; ++j) {
+        const uint64_t at = bytes - want + (uint64_t) j * (want / (uint64_t) parts);
+        const auto it = std::lower_bound(starts.begin(), starts.end(), at);
+        if (it == starts.end() || *it == 0 || *it >= bytes) continue;
+        if (cuts.empty() || *it > cuts.back()) cuts.push_back(*it);
+    }
+    return cuts;
+}
+// Register the base [0, cuts[0]) and each part [cuts[j], cuts[j+1] or bytes) of `a` separately; true when every one is
+// mapped at its host address (ROCm does that for registered memory; checked).  On failure nothing stays registered.
+static bool ps5_tail_register_parts(void* a, const std::vector<uint64_t>& cuts, uint64_t bytes) {
+    const unsigned fl = cudaHostRegisterMapped | cudaHostRegisterPortable;
+    std::vector<std::pair<uint64_t, uint64_t>> r;   // (lo, hi)
+    r.emplace_back(0, cuts.front());
+    for (size_t j = 0; j < cuts.size(); ++j) r.emplace_back(cuts[j], j + 1 < cuts.size() ? cuts[j + 1] : bytes);
+    size_t done = 0;
+    bool ok = true;
+    for (; done < r.size(); ++done) {
+        uint8_t* p = (uint8_t*) a + r[done].first;
+        void* d = nullptr;
+        if (cudaHostRegister(p, (size_t) (r[done].second - r[done].first), fl) != cudaSuccess) { ok = false; break; }
+        if (cudaHostGetDevicePointer(&d, p, 0) != cudaSuccess || d != (void*) p) { (void) cudaHostUnregister(p); ok = false; break; }
+    }
+    if (!ok) {
+        (void) cudaGetLastError();
+        for (size_t k = 0; k < done; ++k) (void) cudaHostUnregister((uint8_t*) a + r[k].first);
+    }
+    return ok;
+}
+
+// PS5 (ps5_part_*): give part i of the RAM tier back.  The caller has the engine quiet (no request in flight, the verifier
+// committed, the adaptive tier quiesced, the device synchronized): from here on the part's experts read as not resident, so
+// every path (decode dispatch, prefill, refills) takes them from the file tier, and nothing can still read its pages.
+bool FileExpertSource::ps5_part_release(size_t i, std::string& why) {
+    if (i >= ps5_part_lo_.size() || ps5_part_out_[i]) return true;
+    if (!complement_ready_ || complement_arena_ == nullptr) { why = "no RAM tier"; return false; }
+    if (exchange_rotation() || !staged_.empty()) { why = "adaptive exchanges are staged"; return false; }
+    const uint64_t lo = ps5_part_lo_[i], hi = ps5_part_hi_[i];
+    std::vector<std::pair<size_t, uint64_t>> stash;
+    for (size_t k = 0; k < complement_offsets_.size(); ++k) {
+        const uint64_t off = complement_offsets_[k];
+        if (off != kNoComplement && off >= lo && off < hi) stash.emplace_back(k, off);
+    }
+    for (const auto& s : stash) complement_offsets_[s.first] = kNoComplement;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    uint8_t* p = (uint8_t*) complement_arena_ + lo;
+    if (cudaHostUnregister(p) != cudaSuccess) {   // still registered: put the experts back, nothing lost
+        (void) cudaGetLastError();
+        for (const auto& s : stash) complement_offsets_[s.first] = s.second;
+        why = "the GPU driver kept the part registered";
+        return false;
+    }
+    // unmap the part and map fresh memory at the same address: after hipHostUnregister the GPU driver still tracks the range
+    // and faults its pages straight back in when they are only MADV_DONTNEED'ed (measured: the RSS was back within 2 s, also in
+    // a 30-line test program); an unmapped range it lets go.  (The arena is one glibc mmap chunk; its header is in the base.)
+#if defined(__linux__)   // (parts exist on Linux only: ps5_set_parts)
+    const size_t len = (size_t) (((hi - lo) + 4095) / 4096 * 4096);
+    (void) munmap(p, len);
+    void* m = mmap(p, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+    if (m != (void*) p) {   // the address range is gone: nothing may ever read it again - stop here rather than corrupt
+        std::fprintf(stderr, "strata PS5: FATAL: part %zu of the RAM tier could not be mapped again at %p (errno %d)\n", i, (void*) p, errno);
+        std::abort();
+    }
+#endif
+    ps5_part_stash_[i] = std::move(stash);
+    if (ps5_stashed_.size() != complement_offsets_.size()) ps5_stashed_.assign(complement_offsets_.size(), 0);
+    for (const auto& s : ps5_part_stash_[i]) ps5_stashed_[s.first] = 1;
+    ps5_part_out_[i] = 1;
+    ps5_tail_released_ = true;
+    return true;
+}
+
+// PS5: read part i's experts again from the files and register it; they read as resident only once their bytes are back.
+bool FileExpertSource::ps5_part_restore(size_t i, std::string& why) {
+    if (i >= ps5_part_lo_.size() || !ps5_part_out_[i]) return true;
+    uint8_t* base = (uint8_t*) complement_arena_;
+    std::vector<Fill> batch;
+    bool ok = true;
+    auto flush = [&]() {
+        if (batch.empty()) return;
+        bool done = read_direct(batch.data(), batch.size());
+        for (size_t k = 0; !done && k < batch.size(); ++k)
+            if (!copy_from_files(batch[k].layer, batch[k].e, batch[k].dst)) ok = false;
+        batch.clear();
+    };
+    // an expert the adaptive tier moved into the GPU cache while the part was out stays there only: its place in the part is
+    // left empty (the tier holds no expert twice).  So is one that already has another RAM place again (ps5_part_stashed
+    // keeps the RAM tier's own moves away from these; this is the guard behind it).
+    std::vector<std::pair<size_t, uint64_t>> back;
+    back.reserve(ps5_part_stash_[i].size());
+    for (const auto& s : ps5_part_stash_[i])
+        if (!(ps5_in_gpu_ && ps5_in_gpu_(s.first)) && complement_offsets_[s.first] == kNoComplement) back.push_back(s);
+    for (const auto& s : back) {
+        batch.push_back({0, (int64_t) (s.first / (size_t) n_expert_), (int64_t) (s.first % (size_t) n_expert_), base + s.second});
+        if (batch.size() == 32) flush();
+    }
+    flush();
+    if (!ok) { why = "an expert could not be read from the files"; return false; }   // they stay file-tier: correct, slower
+    uint8_t* p = base + ps5_part_lo_[i];
+    void* d = nullptr;
+    if (cudaHostRegister(p, (size_t) (ps5_part_hi_[i] - ps5_part_lo_[i]), cudaHostRegisterMapped | cudaHostRegisterPortable) != cudaSuccess ||
+        cudaHostGetDevicePointer(&d, p, 0) != cudaSuccess || d != (void*) p) {
+        (void) cudaGetLastError();
+        if (d != nullptr) (void) cudaHostUnregister(p);
+        why = "the part could not be registered again at its address";
+        return false;   // the experts stay file-tier
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    for (const auto& s : back) complement_offsets_[s.first] = s.second;
+    for (const auto& s : ps5_part_stash_[i])
+        if (s.first < ps5_stashed_.size()) ps5_stashed_[s.first] = 0;
+    ps5_part_stash_[i].clear();
+    ps5_part_out_[i] = 0;
+    ps5_tail_released_ = false;
+    for (const char o : ps5_part_out_) if (o) ps5_tail_released_ = true;
+    return true;
+}
+
+size_t FileExpertSource::ps5_release_until(uint64_t want_avail, const char* who) {
+    size_t n = 0;
+    uint64_t avail = 0, before = 0;
+    (void) available_memory_bytes(before);
+    size_t experts = 0;
+    uint64_t bytes = 0;
+    for (size_t i = ps5_part_lo_.size(); i-- > 0;) {
+        if (!available_memory_bytes(avail) || avail >= want_avail) break;
+        if (ps5_part_out_[i]) continue;
+        std::string why;
+        if (!ps5_part_release(i, why)) {
+            std::fprintf(stderr, "strata PS5: the RAM tier keeps part %zu (%s)\n", i, why.c_str());
+            break;
+        }
+        ++n;
+        experts += ps5_part_stash_[i].size();
+        bytes += ps5_part_hi_[i] - ps5_part_lo_[i];
+    }
+    if (n > 0) {
+        (void) available_memory_bytes(avail);
+        size_t out = 0;
+        for (const char o : ps5_part_out_) out += o ? 1 : 0;
+        std::fprintf(stderr, "strata PS5: %s: the RAM tier gave back %zu part(s), %.0f MiB (%zu experts, now read from the files); "
+                     "%zu of %zu parts out, %llu -> %llu MiB available\n", who, n, (double) bytes / 1048576.0, experts, out,
+                     ps5_part_lo_.size(), (unsigned long long) (before >> 20), (unsigned long long) (avail >> 20));
+    }
+    return n;
+}
+
+void FileExpertSource::ps5_restore_parts(uint64_t keep_after, size_t max_parts, const char* who) {
+    size_t n = 0, experts = 0;
+    uint64_t bytes = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+#if defined(__linux__)
+#if defined(__GLIBC__)
+    (void) malloc_trim(0);   // what glibc keeps of the engine's freed memory (a 260K prompt left ~1.3 GiB of it) goes back first
+#endif
+#endif
+    {   // the parts come first (worth more per MiB than the stage pool): the pool's grown buffers go back too - but only when
+        // that lets at least one part come back (a long conversation's K/V holding the RAM would otherwise cost the pool each turn)
+        uint64_t first_len = 0, avail0 = 0, grown = 0;
+        for (size_t i = 0; i < ps5_part_lo_.size(); ++i)
+            if (ps5_part_out_[i]) { first_len = ps5_part_hi_[i] - ps5_part_lo_[i]; break; }
+        {
+            std::lock_guard<std::mutex> lk(stage_mu_);
+            const size_t b = ps5_stage_base_;
+            grown = (uint64_t) ((stage_buf_.size() > b && b > 0 ? stage_buf_.size() - b : 0) + ps5_grow_free_.size()) * stage_blob_;
+        }
+        (void) available_memory_bytes(avail0);
+        if (first_len == 0 || avail0 + grown < first_len + keep_after) return;
+        size_t base = 0, before = 0;
+        std::vector<uint8_t*> spare;
+        {
+            std::unique_lock<std::mutex> lk(stage_mu_);
+            ps5_grow_active_ = false;
+            ps5_grow_cv_.wait(lk, [&] { return !ps5_grow_busy_; });
+            spare.swap(ps5_grow_free_);
+            ps5_grow_dev_.clear();
+            base = ps5_stage_base_;
+            before = stage_buf_.size();
+        }
+        const StageBufFree reg{true, true};
+        for (uint8_t* p : spare) reg(p);
+        if (base > 0 && before > base) (void) ps5_trim_stage_pool(base);
+    }
+    for (size_t i = 0; i < ps5_part_lo_.size() && n < max_parts; ++i) {
+        if (!ps5_part_out_[i]) continue;
+        uint64_t avail = 0;
+        const uint64_t len = ps5_part_hi_[i] - ps5_part_lo_[i];
+        if (!available_memory_bytes(avail) || avail < len + keep_after) break;
+        const size_t ex = ps5_part_stash_[i].size();
+        std::string why;
+        if (!ps5_part_restore(i, why)) {
+            std::fprintf(stderr, "strata PS5: part %zu of the RAM tier stays with the files (%s)\n", i, why.c_str());
+            break;
+        }
+        ++n;
+        experts += ex;
+        bytes += len;
+    }
+    if (n > 0) {
+        size_t out = 0;
+        for (const char o : ps5_part_out_) out += o ? 1 : 0;
+        uint64_t avail = 0;
+        (void) available_memory_bytes(avail);
+        std::fprintf(stderr, "strata PS5: %s: %zu part(s) of the RAM tier are back, %.0f MiB (%zu experts read again in %.0f ms); "
+                     "%zu of %zu parts out, %llu MiB available\n", who, n, (double) bytes / 1048576.0, experts,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), out,
+                     ps5_part_lo_.size(), (unsigned long long) (avail >> 20));
+    }
+}
+
+// PS5: the K/V shrank (kvg_trim, on a quiet device after kv_quiesce): the parts it took come back now, while the grower's keep
+// stays free (a short request does not pass through Prefill::run, so ps5_prompt_begin would not see it).
+void FileExpertSource::ps5_kv_trimmed() {
+    ps5_kv_wants_ = false;
+    if (ps5_tail_released_ && !ps5_room_held_) ps5_restore_parts(ps5_restore_keep(), ps5_part_lo_.size(), "the K/V shrank");
+}
+
+void FileExpertSource::ps5_request_quiet() {
+    if (ps5_tail_released_ && !ps5_room_held_)
+        ps5_restore_parts(ps5_kv_wants_ ? ps5_kv_reserve() : ps5_restore_keep(), ps5_part_lo_.size(), "a request starts with RAM to spare");
+}
+
+// PS5: the K/V takes new memory (kvg_ensure, after its quiesce): keep STRATA_PS5_KV_RESERVE_MIB (default 1200) beside it.
+int64_t FileExpertSource::ps5_ram_make_room(int64_t need_bytes) {
+    if (ps5_part_lo_.empty() || need_bytes <= 0) return 0;
+    const uint64_t reserve = need_bytes >= ((int64_t) 256 << 20) ? ps5_kv_reserve() : ps5_restore_keep();
+    uint64_t before = 0, after = 0;
+    (void) available_memory_bytes(before);
+    if (ps5_release_until((uint64_t) need_bytes + reserve, "the K/V grows") > 0) ps5_kv_wants_ = true;
+    (void) available_memory_bytes(after);
+    return (int64_t) ((after > before ? after - before : 0) >> 20);
+}
+
+int FileExpertSource::ps5_room_hold(bool on, int64_t need_mib, std::string& info) {
+    if (ps5_stage_grow_n() == 0) return 0;
+    char b[256];
+    uint64_t avail = 0;
+    if (!on) {
+        if (ps5_tail_released_) ps5_restore_parts(ps5_restore_keep(), ps5_part_lo_.size(), "the picture reader is gone");
+        if (ps5_room_held_) {
+            ps5_room_held_ = false;
+            ps5_prompts_.fetch_sub(1, std::memory_order_acq_rel);   // the next decode claim starts the grower again
+        }
+        (void) available_memory_bytes(avail);
+        std::snprintf(b, sizeof b, "ps5_room=0 ram_free_mib=%llu", (unsigned long long) (avail >> 20));
+        info = b;
+        std::fprintf(stderr, "strata PS5: the picture reader is gone: the stage pool may grow again (%llu MiB available)\n",
+                     (unsigned long long) (avail >> 20));
+        return 1;
+    }
+    if (!ps5_room_held_) {
+        ps5_room_held_ = true;
+        ps5_trim_wanted_.store(false, std::memory_order_release);   // (trimmed right below)
+        ps5_prompts_.fetch_add(1, std::memory_order_acq_rel);       // as a prompt: no growing while the reader runs
+        size_t base = 0, before = 0, freed = 0;
+        std::vector<uint8_t*> spare;
+        {
+            std::unique_lock<std::mutex> lk(stage_mu_);
+            ps5_grow_active_ = false;
+            ps5_grow_cv_.wait(lk, [&] { return !ps5_grow_busy_; });   // (a registration in progress lands first)
+            spare.swap(ps5_grow_free_);
+            ps5_grow_dev_.clear();
+            base = ps5_stage_base_;
+            before = stage_buf_.size();
+        }
+        const StageBufFree reg{true, true};
+        for (uint8_t* p : spare) reg(p);
+        if (base > 0 && before > base) freed = ps5_trim_stage_pool(base);
+        if (!ps5_part_lo_.empty()) (void) ps5_release_until((uint64_t) std::max<int64_t>(need_mib, 0) << 20, "room for the picture reader");
+        (void) available_memory_bytes(avail);
+        std::fprintf(stderr, "strata PS5: room for the picture reader: the stage pool gave back %zu of its %zu buffers and %zu spare "
+                     "(%.0f MiB); %llu MiB available, the reader needs %lld\n", freed, before, spare.size(),
+                     (double) (freed + spare.size()) * (double) stage_blob_ / 1048576.0, (unsigned long long) (avail >> 20),
+                     (long long) need_mib);
+    } else {
+        (void) available_memory_bytes(avail);
+    }
+    // need_mib is the target the parts were released for; the hold is refused only under STRATA_PS5_READER_MIN_MIB (default
+    // 1800: the GPU reader's 1.37 GiB and an answer's own memory) - a refused hold would leave the reader's start to RAM the
+    // stage pool and the parts take back at once (seen: a CPU fallback reader ran out of memory)
+    static const int64_t reader_min = [] { const char* v = std::getenv("STRATA_PS5_READER_MIN_MIB"); return (int64_t) (v != nullptr ? std::max(0, std::atoi(v)) : 1800); }();
+    if ((int64_t) (avail >> 20) < std::min<int64_t>(need_mib, reader_min)) {   // not enough even so (a long conversation's K/V): the server reads on the CPU
+        if (ps5_tail_released_) ps5_restore_parts(0, ps5_part_lo_.size(), "the picture reader's hold was refused");
+        ps5_room_held_ = false;
+        ps5_prompts_.fetch_sub(1, std::memory_order_acq_rel);
+        std::snprintf(b, sizeof b, "VRAM: PS5: %llu MiB of RAM available after the stage pool gave its spare back, the picture "
+                      "reader needs %lld", (unsigned long long) (avail >> 20), (long long) need_mib);
+        info = b;
+        return -1;
+    }
+    std::snprintf(b, sizeof b, "ps5_room=1 ram_free_mib=%llu", (unsigned long long) (avail >> 20));
+    info = b;
+    return 1;
+}
+
+// The grower: page-locks buffers for the pool (malloc'd, touched, cudaHostRegister'ed: userptr, no TTM pages) while a decode
+// is claiming, the pool plus the ready ones is under STRATA_PS5_STAGE_GROW and MemAvailable stays above
+// STRATA_PS5_STAGE_KEEP_MIB (default 900) plus 32 buffers; at most 8 ready ahead.
+void FileExpertSource::ps5_grow_worker() {
+    strata::platform::name_this_thread("strata-grow");
+    // (normal priority: under SCHED_IDLE the busy decode threads starved it while it held the HIP runtime's lock inside
+    //  cudaHostRegister, and every graph launch waited behind it - decode 57 -> 17 tok/s)
+    static const uint64_t keep = [] { const char* e = std::getenv("STRATA_PS5_STAGE_KEEP_MIB"); return (uint64_t) (e != nullptr ? std::max(0, std::atoi(e)) : 900) << 20; }();
+    const size_t bytes = ((size_t) stage_blob_ + 4095) & ~(size_t) 4095;
+    uint64_t checks = 0;
+    bool room = true;
+    for (;;) {
+        bool want = false;   // a buffer is wanted (false: only the 500 ms passed - the valve below looks at the RAM, nothing grows)
+        {
+            std::unique_lock<std::mutex> lk(stage_mu_);
+            ps5_grow_busy_ = false;
+            ps5_grow_cv_.notify_all();
+            want = ps5_grow_cv_.wait_for(lk, std::chrono::milliseconds(500), [&] {
+                return ps5_grow_quit_ || (ps5_grow_active_ && !ps5_grow_failed_ && ps5_grow_free_.size() < 8 &&
+                                          ps5_prompts_.load(std::memory_order_acquire) == 0 &&
+                                          stage_buf_.size() + ps5_grow_free_.size() < ps5_stage_grow_n());
+            });
+            if (ps5_grow_quit_) return;
+            ps5_grow_busy_ = true;
+        }
+        {   // the safety valve: under STRATA_PS5_STAGE_LOW_MIB (default 600) of MemAvailable the pool stops growing and gives its
+            // grown buffers back at the next quiet point (ps5_prompt_begin, ps5_room_hold), never here.  Freeing a page-locked
+            // buffer makes the HIP runtime wait for the GPU, and during a decode the GPU waits for the host's flags while the
+            // host waits for stage_mu_: freeing them here (under stage_mu_) deadlocked the engine (2026-12-09, gdb:
+            // ps5_trim_stage_pool -> vector::resize -> hipHostUnregister spinning; strata-host in begin_layer on the mutex).
+            static const uint64_t low = [] { const char* e = std::getenv("STRATA_PS5_STAGE_LOW_MIB"); return (uint64_t) (e != nullptr ? std::max(0, std::atoi(e)) : 600) << 20; }();
+            uint64_t av = 0;
+            if (available_memory_bytes(av) && av < low) {
+                if (!ps5_trim_wanted_.exchange(true, std::memory_order_acq_rel)) {
+                    static int said = 0;
+                    if (said++ < 5)
+                        std::fprintf(stderr, "strata PS5: MemAvailable %llu MiB: the stage pool stops growing and gives its grown "
+                                     "buffers back before the next prompt\n", (unsigned long long) (av >> 20));
+                }
+                {
+                    std::lock_guard<std::mutex> lk(stage_mu_);
+                    ps5_grow_busy_ = false;
+                }
+                ps5_grow_cv_.notify_all();
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                continue;
+            }
+        }
+        // GitHub issue #2 (strata-ps5): the timeout used to go on to page-lock a buffer nobody wanted.  After a prompt under
+        // STRATA_PS5_STAGE_TRIM_TOKENS with the pool at its maximum, growth stays off for the whole answer, so the buffer was
+        // freed again right here under stage_mu_: hipHostUnregister waits for the GPU, whose verify window waits for the host,
+        // which waits for stage_mu_ - "no progress for 60 s ... the CPU experts of layer N".  (tools/test_ps5_grower.py)
+        if (!want) continue;
+        if (ps5_prompts_.load(std::memory_order_acquire) != 0) {   // (a prompt began since)
+            {
+                std::lock_guard<std::mutex> lk(stage_mu_);
+                ps5_grow_busy_ = false;
+            }
+            ps5_grow_cv_.notify_all();
+            continue;
+        }
+        if (checks++ % 8 == 0) {
+            uint64_t avail = 0;
+            room = available_memory_bytes(avail) && avail >= keep + bytes * 32;
+        }
+        if (ps5_trim_wanted_.load(std::memory_order_acquire)) room = false;   // (the valve fired: no growing until the trim)
+
+        static int said = 0;
+        if (said < 3) { ++said; uint64_t a = 0; available_memory_bytes(a); std::fprintf(stderr, "strata PS5 grower: room %d (MemAvailable %llu MiB, keep %llu MiB), pool %zu, ready %zu\n", (int) room, (unsigned long long) (a >> 20), (unsigned long long) (keep >> 20), stage_buf_.size(), ps5_grow_free_.size()); }
+        if (!room) {   // look again in a while (the decode's claims keep waking it)
+            {
+                std::lock_guard<std::mutex> lk(stage_mu_);
+                ps5_grow_busy_ = false;
+            }
+            ps5_grow_cv_.notify_all();
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            checks = 0;
+            continue;
+        }
+        void* q = nullptr;
+        uint8_t* got = nullptr;
+        g_ps5_grow_map_bytes.store((size_t) bytes, std::memory_order_release);   // (every grown buffer: mmap'd, see StageBufFree)
+        q = ps5_map_pages((size_t) bytes);
+        if (q != nullptr) {
+            std::memset(q, 0, bytes);
+            if (cudaHostRegister(q, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) got = (uint8_t*) q;
+            else { (void) cudaGetLastError(); ps5_unmap_pages(q, (size_t) bytes); }
+        }
+        void* gdev = nullptr;
+        if (got != nullptr && (cudaHostGetDevicePointer(&gdev, got, 0) != cudaSuccess || gdev == nullptr)) { (void) cudaGetLastError(); gdev = nullptr; }
+        std::lock_guard<std::mutex> lk(stage_mu_);
+        if (got != nullptr) ps5_grow_dev_.push_back({got, (uint8_t*) gdev});
+        if (got == nullptr) {
+            ps5_grow_failed_ = true;
+            std::fprintf(stderr, "FileExpertSource: PS5 stage pool growth stopped at %zu buffers (a page-locked buffer was refused)\n",
+                         stage_buf_.size());
+        } else {
+            // also when growth was switched off meanwhile: whoever did that waits for ps5_grow_busy_ and frees the ready
+            // buffers itself, at its quiet point (ps5_prompt_begin, ps5_restore_parts, ps5_room_hold); a short prompt keeps
+            // them.  This thread never frees page-locked memory: that waits for the GPU.
+            ps5_grow_free_.push_back(got);
+        }
+    }
+}
+
+void FileExpertSource::ps5_grow_stop() {
+    {
+        std::lock_guard<std::mutex> lk(stage_mu_);
+        ps5_grow_quit_ = true;
+    }
+    ps5_grow_cv_.notify_all();
+    if (ps5_grow_th_.joinable()) ps5_grow_th_.join();
+    std::vector<uint8_t*> spare;   // (freed after the lock: it waits for the GPU)
+    {
+        std::lock_guard<std::mutex> lk(stage_mu_);
+        spare.swap(ps5_grow_free_);
+        ps5_grow_dev_.clear();
+        ps5_grow_quit_ = false;    // close() runs before a reopen too: a later decode may start the grower again
+        ps5_grow_active_ = false;
+        ps5_grow_busy_ = false;
+    }
+    for (uint8_t* p : spare) StageBufFree{true, true}(p);
 }
 
 // A blob assembled from the three role slices.  The buffer of a (layer, expert) is reused for another only once
@@ -2395,6 +3215,7 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         }
         return true;
     }
+    const auto cs0 = std::chrono::steady_clock::now();
     v = stage_buf_.size();
     uint64_t oldest = std::numeric_limits<uint64_t>::max();
     for (size_t i = 0; i < stage_buf_.size(); ++i)
@@ -2403,6 +3224,51 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
             oldest = stage_used_[i];
             v = i;
         }
+    if (Ps5PlanStats::on()) {
+        g_ps5_plan.cl_n.fetch_add(1);
+        g_ps5_plan.cl_scan_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - cs0).count());
+    }
+    // PS5 (STRATA_PS5_STAGE_CAP=N): at N buffers the pool stops growing while a buffer of an EARLIER layer is free: the
+    // decode's GPU has computed a layer before the host is asked for the next one, so such a buffer is read by nothing
+    // (a copy queued out of it is still fenced below, #1237), or one claimed N claims ago (the slot refills after a prompt
+    // claim ~700 in one step: their copies are fenced the same way).  Pinned buffers are RAM the experts want.
+    static const size_t ps5_cap = [] { const char* c = std::getenv("STRATA_PS5_STAGE_CAP"); return c != nullptr ? (size_t) std::max(0, std::atoi(c)) : (size_t) 0; }();
+    // PS5 (STRATA_PS5_STAGE_MIN=N, measurement): the pool grows to N buffers before it reuses one (a larger LRU of the file tier)
+    static const size_t ps5_min = [] { const char* c = std::getenv("STRATA_PS5_STAGE_MIN"); return c != nullptr ? (size_t) std::max(0, std::atoi(c)) : (size_t) 0; }();
+    if (ps5_min > 0 && stage_buf_.size() < ps5_min) v = stage_buf_.size();
+    // PS5 STRATA_PS5_STAGE_GROW: a decode claim that would evict takes a buffer the grower thread made instead (the
+    // registration, ~0.5 ms, never runs on this path), and wakes the grower for the next
+    bool ps5_grow_reg = false;
+    if (v != stage_buf_.size() && !ahead && ps5_stage_grow_n() > stage_buf_.size() && !ps5_grow_failed_ && in_decode() && stage_blob_ > 0 &&
+        ps5_prompts_.load(std::memory_order_acquire) == 0) {
+        if (!ps5_grow_active_) {
+            ps5_grow_active_ = true;
+            const bool start = !ps5_grow_th_.joinable() && !ps5_grow_quit_;
+            if (start) ps5_grow_th_ = std::thread([this] { ps5_grow_worker(); });
+            static int said = 0;
+            if (said++ < 3) std::fprintf(stderr, "strata PS5 grower: activated (pool %zu, thread %s, quit %d)\n", stage_buf_.size(), start ? "started" : "running", (int) ps5_grow_quit_);
+        }
+        if (!ps5_grow_free_.empty()) {
+            if (ps5_stage_base_ == 0) ps5_stage_base_ = std::max<size_t>(stage_buf_.size(), 256);   // (a pool worker starts with a few buffers: a prompt would keep only those)
+            v = stage_buf_.size();
+            ps5_grow_reg = true;
+        }
+        ps5_grow_cv_.notify_one();
+    }
+    // PS5: while the picture reader holds the room (ps5_room_hold), the pool reuses its oldest buffer past
+    // STRATA_PS5_HOLD_STAGE_CAP (default 256) instead of allocating more: the RAM tier's tail is read from the files then,
+    // and new buffers would take the reader's RAM (measured: +650 MiB in one answer).  Only where a buffer comes from.
+    static const size_t hold_cap = [] { const char* c = std::getenv("STRATA_PS5_HOLD_STAGE_CAP"); return c != nullptr ? (size_t) std::max(1, std::atoi(c)) : (size_t) 256; }();
+    const size_t cap_now = ps5_cap > 0 ? ps5_cap : ps5_room_held_ ? hold_cap : 0;
+    if (v == stage_buf_.size() && cap_now > 0 && stage_buf_.size() >= cap_now) {
+        oldest = std::numeric_limits<uint64_t>::max();
+        for (size_t i = 0; i < stage_buf_.size(); ++i)
+            if (!stage_busy_[i] && (stage_epoch_[i] < epoch_ || stage_used_[i] + (uint64_t) cap_now <= seq) &&
+                stage_used_[i] < oldest) {
+                oldest = stage_used_[i];
+                v = i;
+            }
+    }
     if (v == stage_buf_.size()) {
         if (stage_blob_ == 0) return false;   // no buffer size is known: a zero-byte buffer would be a blob-sized overrun
         // Pinned, where the driver allows: a stage buffer is the source of the cache fill's cudaMemcpyAsync,
@@ -2419,18 +3285,40 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         }
         void* p = nullptr;
         cudaError_t pin_err = cudaSuccess;
-        if (want_pin) pin_err = cudaHostAlloc(&p, (size_t) stage_blob_, cudaHostAllocDefault);
-        const bool pinned = want_pin && pin_err == cudaSuccess && p != nullptr;
+        uint8_t* grown = nullptr;
+        if (ps5_grow_reg) {   // PS5 STRATA_PS5_STAGE_GROW: one the grower page-locked
+            grown = ps5_grow_free_.back();
+            ps5_grow_free_.pop_back();
+            want_pin = false;
+        }
+        if (want_pin) pin_err = ps5_stage_nc() ? ps5_host_alloc(&p, (size_t) stage_blob_, true)
+                                               : cudaHostAlloc(&p, (size_t) stage_blob_, cudaHostAllocDefault);
+        // (a grown buffer is page-locked too: the GPU reads it in place and its reuse waits for the GPU's copies - #1237)
+        const bool pinned = grown != nullptr || (want_pin && pin_err == cudaSuccess && p != nullptr);
         if (!pinned) (void) cudaGetLastError();   // the failed alloc's sticky error is ours, not the caller's
-        uint8_t* raw = pinned ? (uint8_t*) p : new (std::nothrow) uint8_t[(size_t) stage_blob_];
+        uint8_t* raw = grown != nullptr ? grown : pinned ? (uint8_t*) p : new (std::nothrow) uint8_t[(size_t) stage_blob_];
         if (raw == nullptr) return false;
-        stage_buf_.emplace_back(raw, StageBufFree{pinned});
+        stage_buf_.emplace_back(raw, StageBufFree{pinned, grown != nullptr});
+        {   // PS5: the buffer's device address, once (ps5_stage_begin reads it without a runtime call)
+            const uint8_t* dv = nullptr;
+            if (grown != nullptr) {
+                for (size_t j = 0; j < ps5_grow_dev_.size(); ++j)
+                    if (ps5_grow_dev_[j].first == grown) { dv = ps5_grow_dev_[j].second; ps5_grow_dev_[j] = ps5_grow_dev_.back(); ps5_grow_dev_.pop_back(); break; }
+            } else if (pinned) {
+                void* dd = nullptr;
+                if (cudaHostGetDevicePointer(&dd, raw, 0) == cudaSuccess && dd != nullptr) dv = (const uint8_t*) dd;
+                else (void) cudaGetLastError();
+            }
+            if (stage_dev_.size() < stage_buf_.size() - 1) stage_dev_.resize(stage_buf_.size() - 1, nullptr);
+            stage_dev_.push_back(dv);
+        }
         stage_idx_[raw] = stage_buf_.size() - 1;
         stage_ev_.push_back(nullptr);
         stage_ev_live_.push_back(0);
         if (pinned && !stage_pin_said_) {
             stage_pin_said_ = true;
-            std::fprintf(stderr, "FileExpertSource: the stage buffers are pinned (cudaHostAlloc)\n");
+            std::fprintf(stderr, "FileExpertSource: the stage buffers are pinned (cudaHostAlloc%s)\n",
+                         ps5_stage_nc() ? ", non-coherent: STRATA_PS5_STAGE_NC" : "");
         } else if (!pinned && want_pin && !stage_pin_failed_said_) {
             stage_pin_failed_said_ = true;
             std::fprintf(stderr, "FileExpertSource: cudaHostAlloc failed for a stage buffer (%s) - pageable it is\n",
@@ -2454,6 +3342,8 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         // for has long been consumed; a wait here means the stream is more than a pool behind.
         if (v < stage_ev_live_.size() && stage_ev_live_[v]) {
             stage_ev_live_[v] = 0;
+            const auto cf0 = std::chrono::steady_clock::now();
+            struct FenceTime { std::chrono::steady_clock::time_point t; ~FenceTime() { if (Ps5PlanStats::on()) { g_ps5_plan.cl_fence_n.fetch_add(1); g_ps5_plan.cl_fence_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t).count()); } } } ft{cf0};
             if (stage_ev_[v] != nullptr) {
                 if (cudaEventQuery((cudaEvent_t) stage_ev_[v]) == cudaErrorNotReady) {
                     stage_fence_waits_.fetch_add(1, std::memory_order_relaxed);
@@ -2595,6 +3485,7 @@ bool FileExpertSource::fill_stage(size_t v, int64_t layer, int64_t expert, uint8
 #else
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = copy_from_files(layer, expert, dst);
+    if (ok && ps5_stage_nc()) ps5_flush_cpu(dst, (size_t) layer_blob_bytes_[(size_t) layer]);   // a CPU copy: written back
     publish_stage(v, layer, ok, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
     return ok;
 #endif
@@ -2628,6 +3519,154 @@ void FileExpertSource::publish_stage(size_t v, int64_t layer, bool ok, double us
     stage_cv_.notify_all();
 }
 
+// PS5 (STRATA_PS5_STAGE_PCIE): a pinned stage buffer's device address.  cudaHostAlloc's default allocation is mapped
+// and coherent (HIP: fine-grained), so the GPU reads what the O_DIRECT read (or the fallback copy) put there.  The
+// buffer stays claimed while the window's later layers run (claim_stage takes a buffer only 3 layers or 256 claims
+// later), and the GPU has computed this layer before the host is asked for a later one.
+const uint8_t* FileExpertSource::stage_alias(const uint8_t* blob) {
+    if (blob == nullptr) return nullptr;
+    {
+        std::lock_guard<std::mutex> lk(stage_mu_);
+        const auto it = stage_idx_.find(blob);
+        if (it == stage_idx_.end()) return nullptr;        // not a stage buffer: the resident arena or the mapping
+        if (!stage_buf_[it->second].get_deleter().pinned) return nullptr;
+    }
+    void* dev = nullptr;
+    if (cudaHostGetDevicePointer(&dev, (void*) blob, 0) != cudaSuccess || dev == nullptr) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    return (const uint8_t*) dev;
+}
+
+// PS5 (STRATA_PS5_STAGE_PCIE): the claim half first - every expert gets its stage buffer now (claim_todo; one already
+// staged or in flight keeps its own) - so the plan can name the buffers before the bytes are there; the reads run on a
+// helper thread (the same O_DIRECT batches as fill_many, the mapped copy for a failed one) while the GPU computes the
+// layer's VRAM experts.  ps5_stage_end joins them before flag B releases the GPU to the PCIe groups.
+int64_t FileExpertSource::ps5_stage_begin(int64_t layer, const int64_t* experts, int64_t n, const uint8_t** dev) {
+    for (int64_t i = 0; i < n; ++i) dev[i] = nullptr;
+    ps5_sp_host_.assign((size_t) std::max<int64_t>(n, 0), nullptr);
+    if (!staged() || direct_.empty() || n <= 0 || layer < 0 || layer >= n_layers_) return 0;
+    const auto st0 = std::chrono::steady_clock::now();
+    prefetch_end();
+    {   // (ps5_stage_end ran for the last batch; a layer that failed before it waits here)
+        std::unique_lock<std::mutex> lk(ps5_sp_mu_);
+        ps5_sp_cv_.wait(lk, [&] { return ps5_sp_done_; });
+    }
+    const auto st1 = std::chrono::steady_clock::now();
+    async_todo_.clear();
+    async_fill_us_ = 0;
+    claim_todo(layer, experts, n, async_todo_, nullptr, false);
+    const auto st2 = std::chrono::steady_clock::now();
+    int64_t got = 0;
+    {
+        std::lock_guard<std::mutex> lk(stage_mu_);
+        for (int64_t i = 0; i < n; ++i) {
+            const auto it = stage_of_.find(layer * n_expert_ + experts[i]);
+            if (it == stage_of_.end() || !stage_buf_[it->second].get_deleter().pinned) continue;
+            const size_t v = it->second;
+            const uint8_t* d = v < stage_dev_.size() ? stage_dev_[v] : nullptr;   // (cached at the buffer's creation)
+            if (d == nullptr) continue;
+            ps5_sp_host_[(size_t) i] = stage_buf_[v].get();
+            dev[i] = d;
+            ++got;
+        }
+    }
+    if (Ps5PlanStats::on()) {
+        const auto st3 = std::chrono::steady_clock::now();
+        g_ps5_plan.sb_calls.fetch_add(1);
+        g_ps5_plan.sb_wait_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(st1 - st0).count());
+        g_ps5_plan.sb_claim_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(st2 - st1).count());
+        g_ps5_plan.sb_dev_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(st3 - st2).count());
+    }
+    if (async_todo_.empty()) return got;
+    {
+        std::lock_guard<std::mutex> lk(ps5_sp_mu_);
+        if (!ps5_sp_th_.joinable() && !ps5_sp_quit_) ps5_sp_th_ = std::thread([this] { ps5_sp_worker(); });
+        ps5_sp_todo_.swap(async_todo_);
+        async_todo_.clear();
+        ps5_sp_has_ = true;
+        ps5_sp_done_ = false;
+    }
+    ps5_sp_cv_.notify_all();
+    return got;
+}
+
+void FileExpertSource::ps5_sp_worker() {
+    strata::platform::name_this_thread("strata-stage");
+    tl_decode = true;
+    std::vector<Fill> todo;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(ps5_sp_mu_);
+            ps5_sp_cv_.wait(lk, [&] { return ps5_sp_quit_ || ps5_sp_has_; });
+            if (ps5_sp_quit_) { ps5_sp_done_ = true; ps5_sp_cv_.notify_all(); return; }
+            todo.swap(ps5_sp_todo_);
+            ps5_sp_todo_.clear();
+            ps5_sp_has_ = false;
+        }
+        ps5_demand_busy_.fetch_add(1, std::memory_order_acq_rel);   // the read-ahead waits for these
+        const auto tw = std::chrono::steady_clock::now();
+        for (size_t at = 0; at < todo.size(); at += 16) {
+            const size_t k = std::min<size_t>(16, todo.size() - at);
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = read_direct(todo.data() + at, k);
+            if (ok)
+                for (size_t j = at; j < at + k; ++j) verify_blob(todo[j].layer, todo[j].e, todo[j].dst);
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            for (size_t i = at; i < at + k; ++i) {
+                const Fill& f = todo[i];
+                if (ok) publish_stage(f.v, f.layer, true, us / (double) k);
+                else (void) fill_stage(f.v, f.layer, f.e, f.dst);   // the mapped copy
+            }
+        }
+        if (io_pf_ && !todo.empty()) {   // the reads' wall time, as the synchronous fill counts it
+            io_crit_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tw).count(),
+                                  std::memory_order_relaxed);
+            io_crit_n_.fetch_add(1, std::memory_order_relaxed);
+        }
+        ps5_demand_busy_.fetch_sub(1, std::memory_order_acq_rel);
+        todo.clear();
+        {
+            std::lock_guard<std::mutex> lk(ps5_sp_mu_);
+            ps5_sp_done_ = true;
+        }
+        ps5_sp_cv_.notify_all();
+    }
+}
+
+void FileExpertSource::ps5_sp_stop() {
+    {
+        std::lock_guard<std::mutex> lk(ps5_sp_mu_);
+        ps5_sp_quit_ = true;
+    }
+    ps5_sp_cv_.notify_all();
+    if (ps5_sp_th_.joinable()) ps5_sp_th_.join();
+    std::lock_guard<std::mutex> lk(ps5_sp_mu_);
+    ps5_sp_quit_ = false;
+    ps5_sp_has_ = false;
+    ps5_sp_done_ = true;
+    ps5_sp_todo_.clear();
+}
+
+bool FileExpertSource::ps5_stage_end(int64_t layer, const int64_t* experts, const uint8_t* const* dev, int64_t n) {
+    {   // this layer's reads
+        std::unique_lock<std::mutex> lk(ps5_sp_mu_);
+        ps5_sp_cv_.wait(lk, [&] { return ps5_sp_done_; });
+    }
+    bool ok = true;
+    std::unique_lock<std::mutex> lk(stage_mu_);
+    for (int64_t i = 0; i < n && i < (int64_t) ps5_sp_host_.size(); ++i) {
+        if (dev[i] == nullptr) continue;
+        const int64_t key = layer * n_expert_ + experts[i];
+        // one the read-ahead (or another thread) is still filling
+        stage_cv_.wait(lk, [&] { const auto it = stage_of_.find(key); return it == stage_of_.end() || !stage_busy_[it->second]; });
+        const auto it = stage_of_.find(key);
+        if (it == stage_of_.end() || stage_buf_[it->second].get() != ps5_sp_host_[(size_t) i]) ok = false;   // its read failed
+    }
+    return ok;
+}
+
 void FileExpertSource::note_async_read(const uint8_t* blob, void* stream) {
     if (blob == nullptr) return;
     std::lock_guard<std::mutex> lk(stage_mu_);
@@ -2650,6 +3689,42 @@ void FileExpertSource::note_async_read(const uint8_t* blob, void* stream) {
         return;
     }
     stage_ev_live_[v] = 1;
+}
+
+// PS5: give back the stage buffers past the first `keep` (the cache fill at start grows the pool to ~256 of them, pinned
+// with STRATA_STAGE_PIN: ~330 MiB that stays taken).  At a quiet point only: nothing busy, no copy out of them in flight.
+size_t FileExpertSource::ps5_trim_stage_pool(size_t keep, bool idle_only) {
+    decltype(stage_buf_) gone;   // (declared before the lock, so freed after it: freeing page-locked memory waits for the GPU)
+    std::lock_guard<std::mutex> lk(stage_mu_);
+    if (stage_buf_.size() <= keep) return 0;
+    for (size_t v = keep; v < stage_buf_.size(); ++v) {
+        if (stage_busy_[v]) return 0;
+        // idle_only (during a decode): only buffers no window can still read - claim_stage's own reuse rule
+        if (idle_only && stage_key_[v] >= 0 && stage_epoch_[v] + kStageAge > epoch_) return 0;
+    }
+    size_t freed = 0;
+    for (size_t v = keep; v < stage_buf_.size(); ++v) {
+        if (v < stage_ev_live_.size() && stage_ev_live_[v] && stage_ev_[v] != nullptr) (void) cudaEventSynchronize((cudaEvent_t) stage_ev_[v]);
+        if (v < stage_ev_.size() && stage_ev_[v] != nullptr) (void) cudaEventDestroy((cudaEvent_t) stage_ev_[v]);
+        if (stage_key_[v] >= 0) {
+            const auto it = stage_of_.find(stage_key_[v]);
+            if (it != stage_of_.end() && it->second == v) stage_of_.erase(it);
+        }
+        stage_idx_.erase(stage_buf_[v].get());
+        ++freed;
+    }
+    gone.assign(std::make_move_iterator(stage_buf_.begin() + (std::ptrdiff_t) keep), std::make_move_iterator(stage_buf_.end()));
+    stage_buf_.resize(keep);   // (the deleters of `gone` free the buffers: cudaFreeHost / cudaHostUnregister)
+    if (stage_dev_.size() > keep) stage_dev_.resize(keep);
+    stage_key_.resize(keep);
+    stage_epoch_.resize(keep);
+    stage_used_.resize(keep);
+    stage_busy_.resize(keep);
+    stage_pf_.resize(keep);
+    if (stage_ev_.size() > keep) stage_ev_.resize(keep);
+    if (stage_ev_live_.size() > keep) stage_ev_live_.resize(keep);
+    (void) cudaGetLastError();
+    return freed;
 }
 
 void FileExpertSource::stage_free_events() {
@@ -2756,7 +3831,9 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
         }
     }
     {
+        const auto lw0 = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lk(stage_mu_);
+        if (Ps5PlanStats::on()) g_ps5_plan.cl_lock_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - lw0).count());
         for (int64_t i = 0; i < n; ++i) {
             const int64_t e = experts[i];
             if (e < 0 || e >= n_expert_) continue;
@@ -3021,6 +4098,8 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
     if (!direct_.empty()) {
         // #286: overlapped batches - every role window of 16 blobs in flight at once; a big batch (the profile
         // fill) on up to 4 threads, a decode layer's few misses on this one
+        ps5_demand_busy_.fetch_add(1, std::memory_order_acq_rel);   // PS5 STRATA_PS5_DIRECT_AHEAD waits for these
+        struct DemandDone { std::atomic<int>& c; ~DemandDone() { c.fetch_sub(1, std::memory_order_acq_rel); } } demand_done{ps5_demand_busy_};
         std::atomic<size_t> next{0};
         auto work = [&] {
             for (size_t at; (at = next.fetch_add(16)) < todo.size();) {
@@ -3542,6 +4621,7 @@ void FileExpertSource::release_startup_stage() {
     if (!stage_ev_.empty()) (void) cudaDeviceSynchronize();   // the buffers' last copies end before they are freed (#1237), as close()
     stage_free_events();
     stage_buf_.clear();
+    stage_dev_.clear();
     stage_key_.clear();
     stage_epoch_.clear();
     stage_used_.clear();
@@ -3748,8 +4828,12 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     // own context and aligned buffer, kept for its next batch, so concurrent batches never see each other's events.
     constexpr uint64_t kSector = 4096, kMerge = 32ull << 20;
     constexpr long kDepth = 256;   // requests in flight per thread; a larger batch is read in waves of this many
-    struct Window { int file; uint64_t a0, size, skip, n, at; uint8_t* dst; size_t req; uint64_t in_req; };
-    struct Req { int fd; uint64_t a0, size, pos; };
+    // PS5 (STRATA_PS5_DIRECT_DST=1): a window whose file range, length and destination are whole sectors is read straight
+    // into its destination (its own request, never merged), not into the scratch buffer and copied: no CPU copy of the
+    // blob, and a non-coherent pinned destination then holds DMA'd bytes only (no cache lines to write back).
+    static const bool direct_dst = [] { const char* v = std::getenv("STRATA_PS5_DIRECT_DST"); return v != nullptr && v[0] == '1'; }();
+    struct Window { int file; uint64_t a0, size, skip, n, at; uint8_t* dst; size_t req; uint64_t in_req; bool direct = false; const uint8_t* cached = nullptr; };
+    struct Req { int fd; uint64_t a0, size, pos; uint8_t* into = nullptr; };
     struct Scratch {
         uint8_t* buf = nullptr;
         size_t cap = 0;
@@ -3798,11 +4882,47 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     std::sort(sc.order.begin(), sc.order.end(), [&](size_t a, size_t b) {
         return sc.win[a].file != sc.win[b].file ? sc.win[a].file < sc.win[b].file : sc.win[a].a0 < sc.win[b].a0;
     });
+    // PS5 STRATA_PS5_PC_COPY: the windows the page cache holds are copied from the mapping below, not read
+    const int pc_copy = ps5_pc_copy();
+    size_t n_cached = 0;
+    if (pc_copy > 0 && !unmapped_) {
+        for (Window& x : sc.win) {
+            const uint8_t* mb = role_ptr_.empty() ? base_ : maps_[(size_t) x.file].base;
+            if (mb == nullptr) continue;
+            const uint8_t* src = mb + (size_t) (x.a0 + x.skip);
+            if (ps5_all_cached(src, (size_t) x.n)) {
+                g_ps5_pc.hit.fetch_add(1, std::memory_order_relaxed);
+                g_ps5_pc.hit_bytes.fetch_add(x.n, std::memory_order_relaxed);
+                if (pc_copy == 1) { x.cached = src; ++n_cached; }
+            } else {
+                g_ps5_pc.miss.fetch_add(1, std::memory_order_relaxed);
+                g_ps5_pc.miss_bytes.fetch_add(x.n, std::memory_order_relaxed);
+            }
+        }
+    }
+    auto copy_cached = [&] {
+        if (n_cached == 0) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (const Window& x : sc.win)
+            if (x.cached != nullptr) ps5_copy_nt(x.dst + x.at, x.cached, (size_t) x.n);
+        g_ps5_pc.copy_us.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                                   std::memory_order_relaxed);
+        n_cached = 0;
+    };
     sc.req.clear();
     uint64_t total = 0;
     int last_file = -1;
     for (size_t w : sc.order) {
         Window& x = sc.win[w];
+        if (x.cached != nullptr) { x.req = SIZE_MAX; continue; }
+        if (direct_dst && x.skip == 0 && x.size == x.n && x.size % kSector == 0 && ((uintptr_t) (x.dst + x.at) % kSector) == 0) {
+            x.direct = true;
+            sc.req.push_back({(int) (intptr_t) (direct_.empty() ? pdirect_ : direct_)[(size_t) x.file], x.a0, x.size, 0, x.dst + x.at});
+            x.req = sc.req.size() - 1;
+            x.in_req = 0;
+            last_file = -1;   // nothing merges into a request that reads into its own destination
+            continue;
+        }
         if (!sc.req.empty() && x.file == last_file) {
             Req& q = sc.req.back();
             const uint64_t end = q.a0 + q.size, xend = x.a0 + x.size;
@@ -3842,7 +4962,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             std::memset(&c, 0, sizeof c);
             c.aio_lio_opcode = IOCB_CMD_PREAD;
             c.aio_fildes = (uint32_t) r.fd;
-            c.aio_buf = (uint64_t) (uintptr_t) (sc.buf + r.pos);
+            c.aio_buf = (uint64_t) (uintptr_t) (r.into != nullptr ? r.into : sc.buf + r.pos);
             c.aio_nbytes = r.size;
             c.aio_offset = (int64_t) r.a0;
             c.aio_data = (uint64_t) (w0 + j);
@@ -3858,6 +4978,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             ok = false;
             break;
         }
+        copy_cached();   // PS5 STRATA_PS5_PC_COPY: while the drive reads the rest
         for (size_t done = 0; done < queued;) {
             const long r = syscall(SYS_io_getevents, sc.ctx, 1L, (long) (queued - done), sc.ev.data(), nullptr);
             if (r < 0) {
@@ -3875,10 +4996,13 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             done += (size_t) r;
         }
     }
+    copy_cached();   // nothing was read from the drive
     if (!ok) return false;
     for (const Window& x : sc.win) {
+        if (x.cached != nullptr) continue;   // PS5 STRATA_PS5_PC_COPY: copied from the page cache
         // a request may run past the end of the file: only the role's own bytes have to arrive
         if (sc.got[x.req] < 0 || (uint64_t) sc.got[x.req] < x.in_req + x.skip + x.n) return false;
+        if (x.direct) continue;   // read into its destination
         std::memcpy(x.dst + x.at, sc.buf + sc.req[x.req].pos + x.in_req + x.skip, (size_t) x.n);
     }
     return true;
@@ -3890,6 +5014,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
 
 void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
     if ((role_ptr_.empty() && !io_pf_) || n <= 0 || layer < 0 || layer >= n_layers_) return;
+    if (ps5_ahead_n() > 0 && !direct_.empty()) { ps5_ahead_submit(layer, experts, nullptr, n, 1); return; }
     uint32_t stamp;
     {
         std::lock_guard<std::mutex> lk(stage_mu_);
@@ -4458,7 +5583,27 @@ bool FileExpertSource::pin_cache_complement(
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
     uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
     const GpuFillFn* gpu_fill) {
+    const auto attempt = [&](const detail::ResidentRetry* retry, uint64_t& failed_bytes, std::string& reason) {
+        return pin_cache_complement_attempt(cache, reason, pin, additional_gpu_pairs, lend_from_slot,
+                                             headroom_bytes, budget_bytes, rank, retry, failed_bytes, gpu_fill);
+    };
+#if defined(_WIN32)
+    return detail::try_resident_allocation(attempt, [](detail::HostMemory& m) { return detail::host_available_memory(m); },
+                                            headroom_bytes, err);
+#else
+    uint64_t failed_bytes = 0;
+    return attempt(nullptr, failed_bytes, err);
+#endif
+}
+
+bool FileExpertSource::pin_cache_complement_attempt(
+    const ExpertCache& cache, std::string& err, bool pin,
+    const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
+    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
+    const detail::ResidentRetry* retry, uint64_t& failed_bytes,
+    const GpuFillFn* gpu_fill) {
     err.clear();
+    failed_bytes = 0;
     const auto pin_t0 = std::chrono::steady_clock::now();
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
@@ -4510,7 +5655,7 @@ bool FileExpertSource::pin_cache_complement(
     // counts those file pages in this process's working set, not as available: a 32 GB PC read 0.44 GiB here
     // (20.7 GiB before the start).  Trimmed, they move to the standby list (still cached, counted as available).
     // Resident mode only: nothing else calls this function.  Locked/pinned pages stay; the rest fault back softly.
-    {
+    if (retry == nullptr) {
         uint64_t before = 0, after = 0;
         const bool read_before = available_memory_bytes(before);
         (void) SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
@@ -4526,26 +5671,27 @@ bool FileExpertSource::pin_cache_complement(
     bool wddm_pin_cap_set = false;
     uint64_t wddm_pin_cap = 0;
 #endif
-    uint64_t budget_physical = 0;   // #403: reuse the memory snapshot a budget was sized from
-    uint64_t budget_commit = std::numeric_limits<uint64_t>::max();
+    uint64_t budget_physical = retry ? retry->memory.available : 0;   // #403: reuse the sizing snapshot
+    uint64_t budget_commit = retry ? retry->memory.commit : std::numeric_limits<uint64_t>::max();
     // #7089: with a partial lend reservation, how many of each stage lend region's pairs (highest slot first) the RAM budget reserved before it
     // filled the complement (empty: all of them, or no budget).  The stage lend regions are appended in this order further down, so the
     // reserved ones are certain to be kept.
     std::vector<size_t> lend_reserved_prefix;
     if (budget_bytes > 0) {
         // CS-T: a RAM budget.  The complement's experts in `rank` order (the expert profile, hottest first) while
-        // they fit, the rest left on the mapped files; Windows commit capacity also limits the allocation (#730).
-        uint64_t physical = 0;
+        // they fit, the rest left on the mapped files. Commit limits only the retry, so a page file can grow (#730).
+        uint64_t physical = budget_physical;
         std::string mem_why;
-        if (!available_memory_bytes(physical, &budget_commit, &mem_why)) {
+        if (retry == nullptr && !available_memory_bytes(physical, nullptr, &mem_why)) {
             err = std::string(budget_automatic_ ? "FileExpertSource: cannot determine available memory for the automatic RAM copy"
-                                                : "FileExpertSource: cannot determine available memory for --resident-budget-gib") + mem_why;
+                                    : "FileExpertSource: cannot determine available memory for --resident-budget-gib") + mem_why;
             return false;
         }
         budget_physical = physical;
         const uint64_t available = std::min(physical, budget_commit);
         const char* limit = budget_commit < physical ? "commit" : "RAM";
-        const uint64_t clamped = detail::clamp_resident_budget(budget_bytes, physical, budget_commit, headroom_bytes);
+        uint64_t clamped = detail::clamp_resident_budget(budget_bytes, physical, budget_commit, headroom_bytes);
+        if (retry != nullptr) clamped = std::min(clamped, retry->limit);
         if (budget_bytes > clamped) {
             // #403: 256 MiB under the room, so the engine's own allocations after this reading still leave the
             // headroom (a budget clamped to exactly the room failed the safety check below on a reading a few MB
@@ -4665,7 +5811,7 @@ bool FileExpertSource::pin_cache_complement(
                 at += b;
                 ++held;
             }
-        if (what_fits && held == 0 && stage_lend_reserve == 0) {   // #467: nothing to keep - the caller's plain mmap fallback, not an empty copy
+        if ((what_fits || retry != nullptr) && held == 0 && stage_lend_reserve == 0) {   // #467: nothing to keep - the caller's plain mmap fallback, not an empty copy (#1064: nor after a failed allocation)
             err = "FileExpertSource: available memory cannot hold any expert of the complement";
             return false;
         }
@@ -4713,21 +5859,23 @@ bool FileExpertSource::pin_cache_complement(
         // #403: with a budget, the reading it was sized from - a second reading a few MB lower (the engine's own
         // allocations, the file cache) failed a budget the first one had clamped.  (A budget turns `lend` off.)
         uint64_t physical = budget_physical;
-        uint64_t commit = budget_commit;
+        const uint64_t commit = budget_commit;
         std::string mem_why3;
-        if (physical == 0 && !available_memory_bytes(physical, &commit, &mem_why3)) {
+        if (retry == nullptr && physical == 0 && !available_memory_bytes(physical, nullptr, &mem_why3)) {
             err = "FileExpertSource: cannot determine available memory for the resident-memory safety check" + mem_why3;
             return false;
         }
         const uint64_t available = std::min(physical, commit);
         budget = available > headroom_bytes ? available - headroom_bytes : 0;
+        if (retry != nullptr) budget = std::min(budget, retry->limit);
         if (bytes > budget) {
             char message[320];
             std::snprintf(message, sizeof message,
-                          "FileExpertSource: resident complement %.2f GiB exceeds available %s (%.2f GiB) minus the "
-                          "%.0f GiB safety headroom",
-                          (double) bytes / 1073741824.0, commit < physical ? "commit" : "RAM",
-                          (double) available / 1073741824.0, (double) headroom_bytes / 1073741824.0);
+                          "FileExpertSource: resident complement %.2f GiB exceeds the %.2f GiB memory budget "
+                          "(available %s %.2f GiB, %.0f GiB headroom%s)",
+                          (double) bytes / 1073741824.0, (double) budget / 1073741824.0,
+                          commit < physical ? "commit" : "RAM", (double) available / 1073741824.0,
+                          (double) headroom_bytes / 1073741824.0, retry ? ", retry margin included" : "");
             err = message;
 #if defined(__linux__)
             if (std::ifstream mi("/proc/meminfo"); mi) {
@@ -4821,6 +5969,15 @@ bool FileExpertSource::pin_cache_complement(
 #endif
     auto release = [&]() {
         if (arena == nullptr) return;
+        if (ps5_tail_cut_ > 0) {   // PS5 registration in parts (below)
+            (void) cudaHostUnregister(arena);
+            for (const uint64_t lo : ps5_part_lo_) (void) cudaHostUnregister((uint8_t*) arena + lo);
+            std::free(arena);
+            ps5_tail_cut_ = 0;
+            ps5_part_lo_.clear(); ps5_part_hi_.clear(); ps5_part_out_.clear(); ps5_part_stash_.clear();
+            arena = nullptr;
+            return;
+        }
         if (pinned_ok) (void) cudaFreeHost(arena);
         else {
             if (partial_pin > 0) (void) cudaHostUnregister(arena);
@@ -4964,10 +6121,30 @@ bool FileExpertSource::pin_cache_complement(
             }
         }
 #endif
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+        if (pin && !paced) {   // PS5 STRATA_PS5_RAM_TAIL_MIB: malloc'd, registered in parts (see ps5_tail_cut_)
+            const std::vector<uint64_t> cuts = ps5_tail_pick_cuts(offsets, bytes);
+            void* a = nullptr;
+            if (!cuts.empty() && posix_memalign(&a, 4096, (size_t) bytes) == 0 && a != nullptr) {
+                if (ps5_tail_register_parts(a, cuts, bytes)) {
+                    arena = a;
+                    device = (const uint8_t*) a;
+                    pinned_ok = true;
+                    ps5_set_parts(cuts, bytes);
+                    note = "page-locked and mapped (PS5: registered in " + std::to_string(cuts.size() + 1) + " parts; the last " +
+                           std::to_string((bytes - cuts.front()) >> 20) + " MiB can be given back)";
+                } else {
+                    std::free(a);
+                    std::fprintf(stderr, "FileExpertSource: PS5 registration of the complement in parts did not work: one "
+                                         "cudaHostAlloc as before\n");
+                }
+            }
+        }
+#endif
 #ifdef STRATA_Q4_LITE
-        if (pin && !paced && !wddm_skip_pin && !wddm_partial) {
+        if (pin && !paced && !wddm_skip_pin && !wddm_partial && arena == nullptr) {
 #else
-        if (pin && !paced) {
+        if (pin && !paced && arena == nullptr) {
 #endif
             const cudaError_t allocated = cudaHostAlloc(&arena, (size_t) bytes,
                                                          cudaHostAllocMapped | cudaHostAllocPortable);
@@ -5045,6 +6222,7 @@ bool FileExpertSource::pin_cache_complement(
 #endif
                 if (!note.empty()) err += "; " + note;
                 log_complement_memory("after pageable allocation failure", bytes);
+                failed_bytes = bytes;
                 return false;
             }
             if (pin) {
@@ -5548,6 +6726,28 @@ bool FileExpertSource::pin_cache_complement(
                      (unsigned long long) h, (double) bytes / 1073741824.0);
     }
 
+    if (ps5_tail_cut_ == 0 && arena != nullptr && !pinned_ok && partial_pin >= bytes && locked == 0 && device == (const uint8_t*) arena) {
+        // PS5 STRATA_PS5_RAM_TAIL_MIB, the paced path: its one registration of the whole arena becomes one per part (the pages stay)
+        const std::vector<uint64_t> cuts = ps5_tail_pick_cuts(offsets, bytes);
+        if (!cuts.empty()) {
+            (void) cudaHostUnregister(arena);
+            if (ps5_tail_register_parts(arena, cuts, bytes)) {
+                ps5_set_parts(cuts, bytes);
+                note += "; PS5: registered in " + std::to_string(cuts.size() + 1) + " parts, the last " +
+                        std::to_string((bytes - cuts.front()) >> 20) + " MiB can be given back";
+            } else {
+                void* alias = nullptr;
+                if (cudaHostRegister(arena, (size_t) partial_pin, cudaHostRegisterMapped | cudaHostRegisterPortable) != cudaSuccess ||
+                    cudaHostGetDevicePointer(&alias, arena, 0) != cudaSuccess || alias != arena) {
+                    err = "FileExpertSource: PS5: the complement could not be registered again";
+                    (void) cudaGetLastError();
+                    release();
+                    return false;
+                }
+                std::fprintf(stderr, "FileExpertSource: PS5 registration in parts did not work: one registration as before\n");
+            }
+        }
+    }
     complement_arena_ = arena;
 #ifdef STRATA_Q4_LITE
     release_guard.active = false;
@@ -6349,6 +7549,21 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }();
     d.cold_mode = cold_env >= 0 ? cold_env : (d.src != nullptr && d.src->linux_file_defaults() ? 4 : 0);
     pt("begin");
+    {   // PS5 STRATA_PS5_ROUTE_LOG=<file> (measurement only): each window's distinct experts outside VRAM, "win layer expert ram"
+        static FILE* rlog = [] { const char* f = std::getenv("STRATA_PS5_ROUTE_LOG"); return f != nullptr && f[0] != '\0' ? std::fopen(f, "w") : nullptr; }();
+        static long long rwin = 0;
+        if (rlog != nullptr) {
+            if (d.layers == 0) ++rwin;
+            for (int64_t i = 0; i < n_tok * k; ++i) {
+                const int32_t e = ids[i];
+                if (e < 0 || e >= d.n_expert || d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
+                bool dup = false;
+                for (int64_t j = 0; j < i; ++j) dup |= ids[j] == e;
+                if (!dup) std::fprintf(rlog, "%lld %lld %d %d\n", rwin, (long long) d.layers, (int) e, d.src->pinned(d.layers, e) ? 1 : 0);
+            }
+            if (d.layers == 39) std::fflush(rlog);
+        }
+    }
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
     if (!d.usage.empty())
@@ -6470,6 +7685,35 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
             for (int j = 0; j < m && j < nm; ++j) pick[mq[j]] = true;
         }
+        // PS5 (opt-in STRATA_PS5_STAGE_PCIE=1, --pcie-mode direct): a miss that is neither in VRAM nor pinned in RAM is
+        // read first - the layer's such misses in one O_DIRECT batch - into a pinned stage buffer, and the GPU computes it
+        // from there as it computes the PCIe share, instead of the CPU after the publish (the CPU's 0.1-0.3 ms an expert
+        // on the PS5).  Unset: unchanged.  (Not with Foresight: d.fs must be off.)
+        static const bool ps5_stage_pcie = [] { const char* v = std::getenv("STRATA_PS5_STAGE_PCIE"); return v != nullptr && std::atoi(v) != 0; }();
+        const bool sp_on = ps5_stage_pcie && pcie_ok && m > 0 && P.pcie_mode != 0 && !fetch_on && d.peer == nullptr &&
+                           d.remote_count == 0 && d.fs == nullptr;
+        const uint8_t* pcie_alias[64];
+        int64_t sp_want[kMaxWindowEntries];
+        const uint8_t* sp_dev[kMaxWindowEntries];
+        int64_t sp_n = 0;
+        if (sp_on) {
+            for (int q = 0; q < nd; ++q) {
+                const int32_t e = ids[distinct[q]];
+                if (skip_d[q] || e < 0 || e >= d.n_expert) continue;
+                if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;   // VRAM
+                if (d.src->pcie_pinned(d.layers, e)) continue;                                          // pinned RAM
+                if (helper_holds(e)) continue;
+                sp_want[sp_n++] = e;
+            }
+            // the buffers are claimed now and read in the background: the plan names them, flag A goes up at once
+            // (the GPU computes the VRAM experts during the reads), flag B once they have landed (ps5_stage_end below)
+            if (sp_n > 0) {
+                const auto sb0 = std::chrono::steady_clock::now();
+                d.src->ps5_stage_begin(d.layers, sp_want, sp_n, sp_dev);
+                if (Ps5PlanStats::on())
+                    g_ps5_plan.stage_begin_us.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - sb0).count());
+            }
+        }
         void* fs_wait_evs[64];
         int32_t fs_wait_exp[64];
         int fs_waits = 0;
@@ -6520,11 +7764,32 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         ++miss_rank;
                     }
                 } else {
-                    if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
+                    // PS5 (STRATA_PS5_RAM_EARLY=1, --pcie-mode direct): a miss the pinned RAM tier holds needs no read, so it
+                    // joins the VRAM groups (the GPU reads it in place, from its device alias) and is computed while the
+                    // layer's file-tier reads are in flight, not after flag B.  The same kernel on the same bytes, the same
+                    // output rows: bitwise the same.  (This branch: no Foresight.)
+                    static const bool ps5_ram_early = [] { const char* v = std::getenv("STRATA_PS5_RAM_EARLY"); return v != nullptr && v[0] == '1'; }();
+                    if (ps5_ram_early && P.pcie_mode != 0 && !fetch_on && !P.device_hits_only && d.src->pcie_pinned(d.layers, e)) {
+                        const uint8_t* a = d.src->device_alias(d.layers, e);
+                        if (a != nullptr) {
+                            kd = 0;
+                            ptr = (unsigned long long) a;
+                        }
+                    }
+                    if (kd == 0) {
+                        // (taken above: a VRAM group)
+                    } else if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pcie_pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
+                        const uint8_t* alias = nullptr;
+                        if (src == nullptr && sp_on) {   // STRATA_PS5_STAGE_PCIE: its stage buffer, being read
+                            for (int64_t j = 0; j < sp_n; ++j)
+                                if (sp_want[j] == e) { alias = sp_dev[j]; break; }
+                            if (alias != nullptr) { src = alias; ++d.ps5_stage_pcie; }
+                        }
                         if (src != nullptr) {
                             kd = 1;
                             dma_src[fetches] = src;
+                            pcie_alias[fetches] = alias;
                             pcie_i0[fetches] = i0;
                             ++fetches;
                         }
@@ -6549,7 +7814,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const uint64_t bb = lay.blob_bytes(d.layers);
         for (int q = 0; q < fetches; ++q) {       // the PCIe groups: staging slot q, entries after the VRAM ones
             const int64_t i0 = pcie_i0[q];
-            P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
+            P.ptr2[q] = P.pcie_mode != 0 ? (sp_on && pcie_alias[q] != nullptr ? (unsigned long long) pcie_alias[q]
+                                                                              : (unsigned long long) d.src->device_alias(d.layers, ids[i0]))
                                  : P.staging + (unsigned long long) q * (unsigned long long) bb;
             P.start2[q] = entries;
             for (int64_t i = i0; i < n; ++i)
@@ -6623,7 +7889,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             P.counts[2] = fetches;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             pt("publish", fetches);
+            if (Ps5PlanStats::on()) {
+                g_ps5_plan.n.fetch_add(1);
+                g_ps5_plan.to_publish_us.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - c0).count());
+            }
             if (P.publish) P.publish(P.ctx);
+            if (sp_on && sp_n > 0 && !d.src->ps5_stage_end(d.layers, sp_want, sp_dev, sp_n)) {
+                d.failed = true;   // flag B still goes up below (the GPU must not wait forever); the request fails
+                d.fail = "STRATA_PS5_STAGE_PCIE: an expert's stage buffer could not be filled";
+                d.fail_layer = d.layers;
+            }
             pt("fetch", fetches);
             if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);   // the copy engine, beside the CPU's work
         }
@@ -7376,22 +8651,24 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
 // `unbuffered` (Windows, experts_unbuffered): each chunk's 4 KiB-aligned window is read with FILE_FLAG_NO_BUFFERING into
 // an aligned buffer and scattered into the blobs - no copy through the file cache when the drive is read anyway.
 LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
-                            int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad,
-                            bool drop_behind) {
+                            int threads, bool unbuffered, const std::atomic<int>* ready, int64_t lb, int64_t le,
+                            const PadMap* pad, bool drop_behind) {
     // where blob (l, e) goes in `dst`: packed (experts.bin) or the padded layout of pin by need
     auto dst_blob = [&lay, pad](int64_t l, int64_t e) -> uint64_t {
         return pad != nullptr ? pad->blob_off(l, e) : lay.blob_offset(l, e);
     };
     // `ready`: layer l is written only once *ready > l + 1 (a PinnedArena registering its slices meanwhile; the next
-    // slice too, since its registration starts on the page that may hold this layer's tail)
-    auto wait_ready = [ready](int64_t l) {
+    // slice too, since its registration starts on the page that may hold this layer's tail).  POOL: the slices are
+    // the range's, so layer l is slice l - lb
+    auto wait_ready = [ready, lb](int64_t l) {
         if (ready != nullptr)
-            while (ready->load(std::memory_order_acquire) <= l + 1) std::this_thread::yield();
+            while (ready->load(std::memory_order_acquire) <= l - lb + 1) std::this_thread::yield();
     };
     LoadStats st;
-    st.layers = (uint64_t) lay.n_layers;
+    if (le < 0) le = lay.n_layers;
+    st.layers = (uint64_t) (le - lb);
     const auto t0 = std::chrono::steady_clock::now();
-    std::atomic<int64_t> next{0};
+    std::atomic<int64_t> next{lb};   // POOL: only the layers [lb, le)
     std::atomic<bool> bad{false};
 #if defined(_WIN32)
     if (unbuffered) {
@@ -7416,7 +8693,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
             if (buf == nullptr) fail("cannot allocate a read buffer");
             for (;;) {
                 const int64_t l = next.fetch_add(1);
-                if (l >= lay.n_layers || bad) break;
+                if (l >= le || bad) break;
                 wait_ready(l);
                 const auto& fm = lay.fmt[(size_t) l];
                 const uint64_t blob = lay.bytes[(size_t) l];
@@ -7476,7 +8753,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
             st.error = err.empty() ? "unreadable shard while reading the experts from the GGUF" : err;
             return st;
         }
-        st.bytes = lay.total;
+        st.bytes = (le == lay.n_layers ? lay.total : lay.layer_offset(le)) - lay.layer_offset(lb);   // POOL: the range
         st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         return st;
     }
@@ -7495,7 +8772,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         std::vector<uint8_t> buf;
         for (;;) {
             const int64_t l = next.fetch_add(1);
-            if (l >= lay.n_layers || bad) break;
+            if (l >= le || bad) break;
             wait_ready(l);
             const auto& fm = lay.fmt[(size_t) l];
             const uint64_t blob = lay.bytes[(size_t) l];
@@ -7545,7 +8822,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         st.error = "short read or unreadable shard while reading the experts from the GGUF";
         return st;
     }
-    st.bytes = lay.total;
+    st.bytes = (le == lay.n_layers ? lay.total : lay.layer_offset(le)) - lay.layer_offset(lb);
     st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return st;
 }
@@ -7564,7 +8841,14 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         return false;
     }
     const int64_t blob = (int64_t) lay.max_blob;
-    const uint64_t want = lay.total;
+    const uint64_t total = lay.total;
+    // POOL: a node of a pool holds only its own layers' experts
+    const int64_t rlb = std::max<int64_t>(0, range_lb_);
+    const int64_t rle = range_le_ < 0 || range_le_ > n_layers ? n_layers : range_le_;
+    if (rlb >= rle) { err = "ArenaExpertSource: the layer range is empty"; return false; }
+    const uint64_t off0 = lay.layer_offset(rlb);
+    const uint64_t off1 = rle == n_layers ? total : lay.layer_offset(rle);
+    const uint64_t want = off1 - off0;
 
     // plan v0.3 P6: no experts.bin in a native pack -> the experts come straight from the GGUF
     const bool from_gguf = !std::ifstream(path, std::ios::binary) && lay.native && !lay.gguf_off.empty() && !gguf_.empty();
@@ -7579,13 +8863,13 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         std::ifstream f(path, std::ios::binary | std::ios::ate);
         if (!f) { err = "ArenaExpertSource: cannot open " + path; return false; }
         const uint64_t got = (uint64_t) f.tellg();
-        if (got != want && got != want + (uint64_t) blob) {   // + one blob: STRATA_ARENA_MMAP's padded file
+        if (got != total && got != total + (uint64_t) blob) {   // + one blob: STRATA_ARENA_MMAP's padded file
             char buf[400];
             std::snprintf(buf, sizeof buf,
                           "ArenaExpertSource: %s is %llu B but %lld layers x %lld experts (blobs up to %lld B) "
                           "make %llu B - this is not the pack this geometry came from",
                           path.c_str(), (unsigned long long) got, (long long) n_layers, (long long) n_expert,
-                          (long long) blob, (unsigned long long) want);
+                          (long long) blob, (unsigned long long) total);
             err = buf;
             return false;
         }
@@ -7601,7 +8885,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     static const bool arena_mmap = false;   // POSIX mmap/madvise: Linux only for now
 #else
     static const bool arena_mmap = [] { const char* v = std::getenv("STRATA_ARENA_MMAP"); return v && v[0] == '1'; }();
-    if (arena_mmap) {
+    if (arena_mmap && rlb == 0 && rle == n_layers) {   // POOL: a node's range is not the pack's file
         const uint64_t file_bytes = want + (uint64_t) blob;
         uint64_t have = 0;
         {
@@ -7808,9 +9092,9 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     // one layer per registration slice, so no expert straddles two registrations.  The arena is one blob
     // longer than the file: a copy of a whole VRAM slot (the largest blob) may then start at any expert.
     std::vector<uint64_t> bounds, loff, lbytes;
-    for (int64_t l = 0; l < n_layers; ++l) {
-        bounds.push_back(lay.layer_offset(l));
-        loff.push_back(lay.layer_offset(l));
+    for (int64_t l = rlb; l < rle; ++l) {
+        bounds.push_back(lay.layer_offset(l) - off0);   // the registration slices, relative to the range
+        loff.push_back(lay.layer_offset(l));            // where the layer sits in the file
         lbytes.push_back(lay.blob_bytes(l) * (uint64_t) n_expert);
     }
     bounds.push_back(want);
@@ -7820,7 +9104,9 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     // writes experts.bin from the arena).  The file offsets (loff) stay packed; only the destination moves.
     padded_ = false;
     pad_ = PadMap{};
-    if (pin_by_need_ && !pin_pairs_.empty() && !arena_mmap && shared_arena_file.empty()) {   // (a shared arena file has one layout for every process: the packed one)
+    // (POOL: a node's layer range keeps the packed layout: the range's base is biased by its start, which the padded
+    // layout does not follow)
+    if (pin_by_need_ && !pin_pairs_.empty() && !arena_mmap && shared_arena_file.empty() && rlb == 0 && rle == n_layers) {   // (a shared arena file has one layout for every process: the packed one)
         padded_ = true;
         uint64_t at = 0;
         for (int64_t l = 0; l < n_layers; ++l) {
@@ -7890,11 +9176,14 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
               (why.empty() ? std::string{} : ": " + why);
         return false;
     }
+    // the loaders write each layer at its layout offset: hand them the range's base biased back by the offset of its
+    // first layer, so layer rlb lands at the start of this (range-sized) arena (POOL)
+    uint8_t* const biased = (uint8_t*) ((uintptr_t) a->data() - (uintptr_t) off0);
     // #285: unbuffered when the drive is read anyway and the file cache could not keep the experts for the next
     // start either (a 64 GB PC); otherwise the buffered readers, which a warm restart serves from the cache
     std::vector<std::string> files;
     if (from_gguf) {
-        for (int64_t l = 0; l < n_layers; ++l)
+        for (int64_t l = rlb; l < rle; ++l)
             for (int r = 0; r < 3; ++r) {
                 const std::string f = expert_gguf_file(gguf_, lay, l, r);
                 if (std::find(files.begin(), files.end(), f) == files.end()) files.push_back(f);
@@ -7962,12 +9251,15 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         st.seconds = 0.0;
         std::fprintf(stderr, "strata generate: shared expert arena: already filled by another engine; the read is skipped\n");
     } else if (from_gguf) {
-        st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr,
-                               drop_behind_read);
+        st = padded_ ? load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, 0, -1, &pad_, drop_behind_read)
+                     : load_experts_gguf(gguf_, biased, lay, readers, unbuffered, rp, rlb, rle, nullptr, drop_behind_read);
+    } else if (padded_) {   // pin by need (the whole pack only, never a pool range): the buffered reader
+        st = load_experts_ranges(path, a->data(), loff, lbytes, threads, /*chunk=*/8u << 20, rp, &pad_,
+                                 /*drop_behind=*/drop_behind_read);
     } else {
-        if (unbuffered && !padded_) st = load_experts_direct(path, a->data(), loff, lbytes, readers, /*chunk=*/8u << 20, rp);
-        if (!unbuffered || padded_ || (!st.ok && st.error.empty()))   // unaligned ranges / the padded layout: the buffered reader
-            st = load_experts_ranges(path, a->data(), loff, lbytes, threads, /*chunk=*/8u << 20, rp, padded_ ? &pad_ : nullptr,
+        if (unbuffered) st = load_experts_direct(path, biased, loff, lbytes, readers, /*chunk=*/8u << 20, rp);
+        if (!unbuffered || (!st.ok && st.error.empty()))   // unaligned ranges: the buffered reader (the padded layout took the branch above)
+            st = load_experts_ranges(path, biased, loff, lbytes, threads, /*chunk=*/8u << 20, rp, nullptr,
                                      /*drop_behind=*/drop_behind_read);
     }
     if (reg.joinable()) reg.join();
@@ -7993,14 +9285,15 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     // the first start: write experts.bin for the mapped starts after this one - only when the drive has room for it
     // and 2 GiB more (a full drive fails other writes too); otherwise this start says so and runs pinned as before
     std::error_code space_ec;
-    const uint64_t free_disk = arena_mmap && from_gguf ? (uint64_t) std::filesystem::space(
+    const bool mmap_write = arena_mmap && rlb == 0 && rle == n_layers;   // POOL: never a range's part
+    const uint64_t free_disk = mmap_write && from_gguf ? (uint64_t) std::filesystem::space(
         std::filesystem::path(path).parent_path(), space_ec).available : 0;
     const bool room = !space_ec && free_disk >= want + (uint64_t) blob + (2ull << 30);
-    if (arena_mmap && from_gguf && !room)
+    if (mmap_write && from_gguf && !room)
         std::fprintf(stderr, "strata generate: STRATA_ARENA_MMAP: NOT writing %s - %.1f GiB free on that drive, it needs "
                              "%.1f GiB plus 2 GiB to spare; this start keeps the arena in RAM\n", path.c_str(),
                      (double) free_disk / 1073741824.0, (double) (want + (uint64_t) blob) / 1073741824.0);
-    if (arena_mmap && from_gguf && room) {
+    if (mmap_write && from_gguf && room) {
         const std::string tmp = path + ".tmp";
         std::FILE* f = std::fopen(tmp.c_str(), "wb");
         bool ok = f != nullptr && std::fwrite(a->data(), 1, (size_t) want, f) == (size_t) want;
@@ -8015,7 +9308,11 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                      ok ? "wrote" : "could NOT write", path.c_str());
     }
     arena_ = a;
-    base_ = a->data();
+    range_off_ = off0;
+    range_lb_ = rlb;
+    range_le_ = rle;
+    held_bytes_ = want;
+    base_ = biased;                                  // blob(): base_ + the layout offset, as before
     pinned_bytes_ = a->registered_bytes;
     // plan v0.3 P6: device aliases of the mapped registration, for the PCIe share of the misses
     dev_slice_.clear();
@@ -8051,7 +9348,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         std::vector<uint64_t> starts = a->slice_bytes > 0 ? a->slice_starts : std::vector<uint64_t>{0};
         for (uint64_t off : starts) {
             void* d = nullptr;
-            if (cudaHostGetDevicePointer(&d, (void*) (base_ + off), 0) != cudaSuccess) {
+            if (cudaHostGetDevicePointer(&d, (void*) (a->data() + off), 0) != cudaSuccess) {
                 (void) cudaGetLastError();
                 dev_slice_.clear();
                 break;
@@ -8144,10 +9441,10 @@ bool ArenaExpertSource::pcie_layer(int64_t layer) const {
 }
 
 bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
-    if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return false;
+    if (base_ == nullptr || layer < range_lb_ || layer >= range_le_ || expert < 0 || expert >= n_expert_) return false;
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (ranges_) return pin_range_of(arena_off(layer, expert), lay.blob_bytes(layer)) >= 0;   // the whole blob inside ONE registered range
-    return lay.blob_offset(layer, expert) + lay.blob_bytes(layer) <= pinned_bytes_;
+    return lay.blob_offset(layer, expert) - range_off_ + lay.blob_bytes(layer) <= pinned_bytes_;
 }
 
 const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) const {
@@ -8160,15 +9457,16 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
     }
     if (dev_slice_.empty() || !pinned(layer, expert)) return nullptr;
     const auto& lay = strata::kernels::cpu::expert_layout();
-    if (slice_bytes_ == 0) return dev_slice_[0] + lay.blob_offset(layer, expert);
-    // one registration slice per layer
-    if ((size_t) layer >= dev_slice_.size()) return nullptr;
-    return dev_slice_[(size_t) layer] + (uint64_t) expert * lay.blob_bytes(layer);
+    if (slice_bytes_ == 0) return dev_slice_[0] + (lay.blob_offset(layer, expert) - range_off_);
+    // one registration slice per layer (of the range)
+    const int64_t s = layer - range_lb_;
+    if (s < 0 || (size_t) s >= dev_slice_.size()) return nullptr;
+    return dev_slice_[(size_t) s] + (uint64_t) expert * lay.blob_bytes(layer);
 }
 
 const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
     if (base_ == nullptr) return nullptr;
-    if (layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
+    if (layer < range_lb_ || layer >= range_le_ || expert < 0 || expert >= n_expert_) return nullptr;
     const int64_t idx = layer * n_expert_ + expert;
     if (idx < 0 || idx >= blobs_) return nullptr;
     reads_.fetch_add(1, std::memory_order_relaxed);

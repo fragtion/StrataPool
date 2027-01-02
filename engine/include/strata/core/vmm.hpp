@@ -4,10 +4,18 @@
 // the expert cache gives up, and neither moves: every captured graph and stored pointer stays valid.  The driver calls are
 // reached through the runtime's entry-point query on CUDA (and hipMemMap on ROCm 6+ HIP), so nothing links libcuda directly.
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
+#include <thread>
+#include <utility>
 #include <vector>
+
+#include "strata/core/kfd_settle.hpp"
 
 namespace strata::core {
 
@@ -33,10 +41,13 @@ inline bool hip_vmm_enabled_for_arch(const char* gcn_arch, bool linux_host, cons
 /// the expert cache (`hipMemUnmap` -> `hipMemMap` into `xcache`) triggers AMDGPU UTCL2 page faults on the next
 /// SDMA or shader write.  Match `q4lite`'s `STRATA_Q4_ELASTIC_KEEP` rule: keep grown K/V chunks mapped by default
 /// on Linux HIP (bounded by the longest context served), with `STRATA_Q4_ELASTIC_KEEP=0` restoring hand-back.
-inline bool hip_kv_trim_keep_mapped(bool is_hip, bool is_windows, const char* keep_env) noexcept {
+/// gfx1013 (PS5) hands back by default: its shared memory is small (a 238K chat holds 3 GiB of K/V, more than half of the expert
+/// cache), and the remap has run there without a fault; `STRATA_Q4_ELASTIC_KEEP=1` keeps the chunks mapped.
+inline bool hip_kv_trim_keep_mapped(bool is_hip, bool is_windows, const char* keep_env, const char* gcn_arch = nullptr) noexcept {
     if (!is_hip || is_windows) return false;
     if (keep_env != nullptr && keep_env[0] == '0') return false;
-    return true;
+    if (keep_env != nullptr && keep_env[0] == '1') return true;
+    return gcn_arch == nullptr || std::strncmp(gcn_arch, "gfx1013", 7) != 0;
 }
 
 /// A physical chunk: the driver's allocation handle (CUmemGenericAllocationHandle); 0 = none.
@@ -104,6 +115,67 @@ template <class Take> bool VmmRange::map_range(int64_t lo, int64_t hi, Take take
         if (run < 0) run = i;
     }
     return run < 0 || commit_run(run, hi);
+}
+
+// ---- PS5 (STRATA_PS5_MAP_GUARD=1): chunks mapped while the AMD driver had the process's GPU queues evicted.
+// An integrated AMD GPU under memory pressure: TTM swaps GPU buffers out and KFD evicts every queue of the process until
+// they are back (/sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms counts the time).  A chunk mapped (hipMemMap +
+// hipMemSetAccess) around such an eviction could come out unmapped for the GPU: its first touch - the clearing memset of a
+// K/V grow - was a GPU page fault and the engine aborted (PS5, decode-time grows of a 29K-80K token reply; a stress of one
+// grow every ~100 windows faulted at grow 1 and grow 20, with only 10-220 ms of queue eviction in the request).  So the new
+// chunks of a grow are not touched until the counter has been quiet for 0.3 s (0.3 s at least: 60 of 60 stress grows clean,
+// none of them needed a remap); if it moved since just before the maps, each is unmapped and mapped again (its own handle)
+// and the wait repeats.  Without a readable counter it waits 0.3 s.  Off: nothing changes.
+inline bool vmm_map_guard_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PS5_MAP_GUARD"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+/// The process's KFD eviction time in ms; -1 when the guard is off or the counter cannot be read.
+inline int64_t vmm_evicted_ms() {
+#if defined(__linux__)
+    if (!vmm_map_guard_on()) return -1;
+    static const std::string dir = kfd_settle::own_proc_dir();
+    const kfd_settle::Reading r = kfd_settle::read_own_evicted_ms(dir);
+    return r.kind == kfd_settle::Reading::Ok ? r.ms : -1;
+#else
+    return -1;
+#endif
+}
+/// `fresh`: chunks mapped since `before` (vmm_evicted_ms just before the maps) that nothing has touched yet.  false: a remap failed.
+inline bool vmm_guard_fresh(const std::vector<std::pair<VmmRange*, int64_t>>& fresh, int64_t before, const char* what) {
+#if defined(__linux__)
+    if (!vmm_map_guard_on() || fresh.empty()) return true;
+    if (before < 0) {   // no counter to watch: the settling time alone (what kept 60 of 60 stress grows clean on the PS5)
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        return true;
+    }
+    static const std::string dir = kfd_settle::own_proc_dir();
+    const auto t_start = std::chrono::steady_clock::now();
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        (void) kfd_settle::settle([] { return kfd_settle::read_own_evicted_ms(dir); },
+                                  [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); },
+                                  [](double s) { std::this_thread::sleep_for(std::chrono::duration<double>(s)); }, 0.3, 5.0, 0.02);
+        const int64_t after = vmm_evicted_ms();
+        if (after < 0 || after == before) {
+            if (attempt > 0)
+                std::fprintf(stderr, "strata PS5: %s: clean after %d remap(s), %.2f s\n", what, attempt,
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
+            return true;
+        }
+        std::fprintf(stderr, "strata PS5: %lld ms of GPU queue eviction around %s: mapping its %zu new chunks again\n",
+                     (long long) (after - before), what, fresh.size());
+        for (const auto& f : fresh) {
+            const VmmChunk h = f.first->unmap(f.second);
+            if (h == 0) return false;
+            if (!f.first->map_range(f.second, f.second + 1, [h]() { return h; })) return false;
+        }
+        before = after;
+    }
+    std::fprintf(stderr, "strata PS5: %s: the evictions did not stop; going on\n", what);
+#else
+    (void) fresh; (void) before; (void) what;
+#endif
+    return true;
 }
 
 }  // namespace strata::core

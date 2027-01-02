@@ -1268,6 +1268,17 @@ __device__ __forceinline__ int iq2_swar_neg(uint32_t g, uint32_t nib) {
 #endif
 }
 
+__device__ __forceinline__ int iq3_swar_neg(uint32_t g, uint32_t nib) {
+#if STRATA_IQ_W32
+    return iq_sign_negate4(g, nib);
+#else
+    // Every iq3xxs_grid (>= 4) and iq3s_grid (>= 1, odd) byte is nonzero, so (g ^ m) + b negates 1-bit masked bytes with no carry.
+    const uint32_t b = ((nib & 0x0Fu) * 0x00204081u) & 0x01010101u;
+    const uint32_t m = (b << 8) - b;
+    return (int) ((g ^ m) + b);
+#endif
+}
+
 template<> inline constexpr bool kSplit<16> = true;
 template<> struct Split<16> {   // IQ2_XXS
     struct W { int g[8]; int ls; float dw; };
@@ -1435,20 +1446,11 @@ template<> struct Split<18> {   // IQ3_XXS
             r.g[l0 + 0] = iq2_swar_neg((uint32_t) grid_pos.x, s);
             r.g[l0 + 1] = iq2_swar_neg((uint32_t) grid_pos.y, s >> 4);
 #else
-            if constexpr (STAGE_GRID) {
-                // The staged tables hold one mask per 7-bit sign field; bit 7 of the field is the next group's
-                // first sign, which unpack_ksigns cancels, so masking it off is the same value.
-                const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7f;
-                const uint32_t ml = s_grid[256 + v], mh = s_grid[384 + v];
-                r.g[l0 + 0] = (int) ((grid_pos.x ^ ml) + (ml & 0x01010101u));
-                r.g[l0 + 1] = (int) ((grid_pos.y ^ mh) + (mh & 0x01010101u));
-            } else {
-                const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
-                const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-                r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
-                const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-                r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
-            }
+            // SWAR negation from #8517 (bit-exact; skips the sign-mask LDS lookups and __vcmpne4/__vsub4).
+            const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7Fu;
+            const uint32_t s = v | ((__popc(v) & 1u) << 7);
+            r.g[l0 + 0] = iq3_swar_neg((uint32_t) grid_pos.x, s);
+            r.g[l0 + 1] = iq3_swar_neg((uint32_t) grid_pos.y, s >> 4);
 #endif
         }
         r.ls = aux32 >> 28;
@@ -1499,18 +1501,10 @@ template<> struct Split<21> {   // IQ3_S
             r.g[l0 + 0] = iq2_swar_neg((uint32_t) grid_pos.x, sb);
             r.g[l0 + 1] = iq2_swar_neg((uint32_t) grid_pos.y, sb >> 4);
 #else
-            if constexpr (STAGE_GRID) {
-                // The staged tables hold the byte masks of a sign byte's bits 0-3 and 4-7; every iq3s_grid byte is
-                // odd, so (g ^ mask) + (mask & 0x01010101) negates the masked bytes with no carry into the next.
-                const uint32_t ml = s_grid[512 + signs_packed_8[l0 / 2]], mh = s_grid[768 + signs_packed_8[l0 / 2]];
-                r.g[l0 + 0] = (int) (((uint32_t) grid_pos.x ^ ml) + (ml & 0x01010101u));
-                r.g[l0 + 1] = (int) (((uint32_t) grid_pos.y ^ mh) + (mh & 0x01010101u));
-            } else {
-                const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
-                const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
-                r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
-                r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
-            }
+            // SWAR negation from #8517 (bit-exact; every iq3s_grid byte is odd).
+            const uint32_t sb = signs_packed_8[l0 / 2];
+            r.g[l0 + 0] = iq3_swar_neg((uint32_t) grid_pos.x, sb);
+            r.g[l0 + 1] = iq3_swar_neg((uint32_t) grid_pos.y, sb >> 4);
 #endif
         }
         r.ls = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
@@ -6951,6 +6945,28 @@ void iq_embed_prewarm_hip() {
     done.store(true, std::memory_order_release);
 }
 #endif
+__global__ void embed_remap_kernel(const int32_t* __restrict__ tok, const int32_t* __restrict__ map, int64_t n_vocab,
+                                   int32_t* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int32_t t = tok[i];
+    const int32_t m = t >= 0 && (int64_t) t < n_vocab ? map[t] : -1;
+    out[i] = m < 0 ? 0 : m;
+}
+__global__ void iota_i32_kernel(int32_t* out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = (int32_t) i;
+}
+void iq_embed_remap(const int32_t* tokens, const int32_t* map, int64_t n_vocab, int32_t* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    embed_remap_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(tokens, map, n_vocab, out, n);
+    check("iq_embed_remap");
+}
+void iq_iota_i32(int32_t* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    iota_i32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(out, n);
+    check("iq_iota_i32");
+}
 
 void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
                    float* out, void* stream) {
@@ -7745,7 +7761,10 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     constexpr bool kDownSplit = kSplit<TD> || (TD == 7);
     constexpr bool kCanSub8 = kDownSplit && (TD != 8);
     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
-#if defined(__HIPCC__)
+#if defined(__gfx1013__)
+    constexpr bool kSub16Prefetch = false;   // PS5: its dot products are emulated, and with four rows' items loaded at once the kernel spills
+                                             // (Q2_K 264 VGPRs, Q3_K 76; none without): a window of GSQ-RCO Q3_K took 12-18% longer
+#elif defined(__HIPCC__)
     constexpr bool kSub16Prefetch = true;    // measured on gfx1031
 #else
     constexpr bool kSub16Prefetch = false;   // not measured on NVIDIA, where it adds registers (sm_86: 73 -> 82 to 78 -> 97)
@@ -10528,7 +10547,12 @@ int i8_switch_raw() {
     static const int s = strata::kernels::i8_switch_parse(std::getenv("STRATA_EXPERT_I8"));
     return s;
 }
-int i8_switch_state() { return strata::kernels::i8_switch_effective(i8_switch_raw(), g_i8_mmq_free.load(std::memory_order_relaxed)); }
+const char* i8_device_gcn();
+int i8_switch_state() {
+    const int raw = i8_switch_raw();
+    if (raw == -1 && strata::kernels::gfx_arch_is(i8_device_gcn(), "gfx1013")) return 0;   // PS5: no dot instructions, FP16 is faster (2.4x on the Coder's prompts)
+    return strata::kernels::i8_switch_effective(raw, g_i8_mmq_free.load(std::memory_order_relaxed));
+}
 // the current device's gcnArchName, read once per device (a HIP card; "" on a CUDA card)
 const char* i8_device_gcn() {
 #if defined(__HIPCC__)
@@ -11657,6 +11681,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
                 default: break;
             }
+#if !defined(STRATA_PS5_SLIM)   // PS5: the R9700 / Strix Halo gate-up variants (36 of the fused kernel, ~13 MiB) are not compiled
         } else if (strata::core::kqp_amd_dec() && L.n_embd == 2048 &&
                    (L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 23 || L.gu_type == 42)) {
         // KQP AMD bit-exact 2-3 CTA/CU LNT=8 dual-row 16-lane sub-warp GU + 0-ULP INT8 WMMA for hot buckets (cnt >= min_cnt).
@@ -11752,6 +11777,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 22: native_gu_fused_kernel<22, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             default: break;
         }
+#endif  // !STRATA_PS5_SLIM
         } else if (strata::core::rdna23_active() || strata::core::r9700_q4_active()) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
         const bool copy16 = hip_exp_strided8_on() && L.n_embd == 2048;
@@ -12043,8 +12069,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
         } else {
         const int halo_sub512 = (strata::core::halo_q4_fast() || strata::core::r9700_q4_active() || strata::core::kqp_amd_dec()) ? 1 : 0;
+#if !defined(STRATA_PS5_SLIM)
         const bool kqp_sub8 = (strata::core::kqp_amd_dec() || strata::core::rdna23_active()) && L.n_ff == 512;
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#else
+        constexpr bool kqp_sub8 = false;   // PS5: the R9700 / Strix Halo down variants are not compiled
+#endif
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_PS5_SLIM)
         const int raw_min_d = strata::core::kqp_amd_wmma_moe_min();
         const int wmma_min_d = raw_min_d <= 1 ? 1 : raw_min_d == 2 ? 2 : raw_min_d == 3 ? 3 : raw_min_d <= 4 ? 4 : raw_min_d <= 6 ? 6 : 8;
         const bool use_wmma_dn = strata::core::kqp_amd_wmma_moe() && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0 &&
@@ -12085,7 +12115,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             }
         } else {
 #endif
+#if !defined(STRATA_PS5_SLIM)
 #define STRATA_DOWN_LDS_PDL_S8(T) launch_pdl(native_down_lds_kernel<T, 256, false, false, false, LDS_NT, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr)
+#else
+#define STRATA_DOWN_LDS_PDL_S8(T) STRATA_DOWN_LDS_PDL(T)   // (never taken: kqp_sub8 is false)
+#endif
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
         // iq_sub64_on: the IQ down types' 16-call rows (FF 512) as 8-lane rows (NV16_SUB8; the same 64-row blocks)
         const bool sub64 = iq_sub64_d(L);
@@ -12167,7 +12201,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         }
 #undef STRATA_DOWN_LDS_IQ
 #undef STRATA_DOWN_LDS_PDL_S8
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_PS5_SLIM)
         }
 #endif
         }

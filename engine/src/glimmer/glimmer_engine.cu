@@ -4774,14 +4774,22 @@ struct GlimmerEngine::Impl {
         if (!any_tiled) return;
 
         const double t0 = now_sec();
-        int cnt[16] = {};
+        int cnt[32] = {};
         size_t total_bytes = 0;
         const void* old_out_ptr = model.output_weight.d_ptr;
+        constexpr size_t kTileScratchBytes = size_t{32} << 20;   // one band of tiles
+        constexpr size_t kTileRoomBytes = size_t{256} << 20;     // free VRAM that must stay beside a copy
+        std::vector<void*> d_tile_scratch(static_cast<size_t>(model.num_gpus), nullptr);
+        int n_banded = 0;
 
         auto repack_one = [&](GpuMatrix& mat) {
             if (mat.d_ptr == nullptr || !mat.owns_mem || mat.packed || mat.nvfp4_prepacked) return;
             if (mat.d_repack != nullptr || mat.sm86_tiled_kind != tiled86::kNone) return;
-            const int kind = tiled_ext::any_tiled_kind_for_qtype(mat.qtype);
+            int kind = tiled_ext::any_tiled_kind_for_qtype(mat.qtype);
+            if (mat.device >= 0 && mat.device < model.num_gpus && !flags.disable_sm86_iq_tiled &&
+                ws[mat.device].sm_major == 8 && ws[mat.device].sm_minor == 6) {
+                if (const int iq = tiled86::iq_tiled_kind_for_qtype(mat.qtype); iq != tiled86::kNone) kind = iq;
+            }
             if (!tiled_ext::is_any_inplace_tiled(kind)) return;
             if (mat.n_in < 256 || (mat.n_in & 255) != 0 || mat.n_out < 16 || (mat.n_out & 15) != 0) return;
             const int d = mat.device;
@@ -4796,25 +4804,57 @@ struct GlimmerEngine::Impl {
             if (new_bytes != mat.bytes) return; // exact 0-byte overhead invariant
 
             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            auto to_tiled = [&](const void* src, void* dst, int n_rows) {
+                return (tiled86::is_inplace_tiled(kind)
+                            ? tiled86::launch_repack_to_tiled(kind, src, dst, K, n_rows, w.stream)
+                            : tiled_ext::repack_ext_to_tiled(kind, src, dst, K, n_rows, w.stream)) &&
+                       cudaStreamSynchronize(w.stream) == cudaSuccess;
+            };
+            // A copy needs room for the matrix twice.  On a card that is already full, WDDM puts the copy in system memory and
+            // leaves it there (RTX 3060 at 262K: the 551 MiB output layer and the drafter were then read over PCIe, 33 ms and 30 ms
+            // a round), so there the matrix is rewritten where it lies, a band of 16-row tiles at a time.
+            size_t free_b = 0, total_b = 0;
+            const bool roomy = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= new_bytes + kTileRoomBytes;
             void* new_buf = nullptr;
-            if (cudaMalloc(&new_buf, new_bytes) != cudaSuccess || new_buf == nullptr) {
+            if (roomy && cudaMalloc(&new_buf, new_bytes) == cudaSuccess && new_buf != nullptr) {
+                if (!to_tiled(mat.d_ptr, new_buf, N)) {
+                    (void)cudaGetLastError();
+                    (void)cudaFree(new_buf);
+                    return;
+                }
+                void* old_ptr = mat.d_ptr;
+                model.replace_gpu_alloc(d, old_ptr, new_buf, mat.bytes, new_bytes);
+                mat.d_ptr = new_buf;
+            } else {
                 (void)cudaGetLastError();
-                return;
+                const size_t tile_bytes = static_cast<size_t>(K >> 8) * chunk_sz;
+                const int total_tiles = N >> 4;
+                const int band = static_cast<int>(std::min<size_t>(kTileScratchBytes / tile_bytes, static_cast<size_t>(total_tiles)));
+                if (band < 1) return;
+                if (d_tile_scratch[d] == nullptr &&
+                    (cudaMalloc(&d_tile_scratch[d], kTileScratchBytes) != cudaSuccess || d_tile_scratch[d] == nullptr)) {
+                    (void)cudaGetLastError();
+                    d_tile_scratch[d] = nullptr;
+                    return;
+                }
+                auto* base = static_cast<uint8_t*>(mat.d_ptr);
+                for (int t0_idx = 0; t0_idx < total_tiles; t0_idx += band) {
+                    const int n_tiles = std::min(total_tiles - t0_idx, band);
+                    uint8_t* at = base + static_cast<size_t>(t0_idx) * tile_bytes;
+                    if (!to_tiled(at, d_tile_scratch[d], n_tiles * 16)) {
+                        // The first band has changed nothing yet; a later one would leave the matrix in two layouts.
+                        if (t0_idx != 0) throw std::runtime_error("glimmer: in-place tile repack failed half way through a matrix");
+                        (void)cudaGetLastError();
+                        return;
+                    }
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(at, d_tile_scratch[d], static_cast<size_t>(n_tiles) * tile_bytes,
+                                                       cudaMemcpyDeviceToDevice, w.stream));
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+                }
+                ++n_banded;
             }
-            const bool ok = tiled86::is_inplace_tiled(kind)
-                ? tiled86::launch_repack_to_tiled(kind, mat.d_ptr, new_buf, K, N, w.stream)
-                : tiled_ext::repack_ext_to_tiled(kind, mat.d_ptr, new_buf, K, N, w.stream);
-            if (!ok || cudaStreamSynchronize(w.stream) != cudaSuccess) {
-                (void)cudaGetLastError();
-                (void)cudaFree(new_buf);
-                return;
-            }
-
-            void* old_ptr = mat.d_ptr;
-            model.replace_gpu_alloc(d, old_ptr, new_buf, mat.bytes, new_bytes);
-            mat.d_ptr = new_buf;
             mat.sm86_tiled_kind = kind;
-            if (kind >= 0 && kind < 16) ++cnt[kind];
+            if (kind >= 0 && kind < 32) ++cnt[kind];
             total_bytes += new_bytes;
         };
 
@@ -4868,10 +4908,25 @@ struct GlimmerEngine::Impl {
             }
         }
 
+        for (int d = 0; d < model.num_gpus; ++d) {
+            if (d_tile_scratch[d] == nullptr) continue;
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            GLIMMER_CUDA_CHECK(cudaFree(d_tile_scratch[d]));
+        }
+        if (n_banded > 0) std::fprintf(stderr, "[glimmer] inplace_tiled: %d matrices rewritten where they lie (card nearly full)\n", n_banded);
+
         const int ntot = cnt[tiled86::kQ4K] + cnt[tiled86::kQ6K] + cnt[tiled86::kQ3K] + cnt[tiled86::kQ2K] + cnt[tiled86::kIQ4XS] +
                          cnt[tiled_ext::kQ5K] + cnt[tiled_ext::kIQ3S] + cnt[tiled_ext::kIQ3XXS] +
                          cnt[tiled_ext::kIQ2S] + cnt[tiled_ext::kIQ2XS];
-        if (ntot > 0) {
+        const int n86iq = cnt[tiled86::kIQ1M] + cnt[tiled86::kIQ2XXS] + cnt[tiled86::kIQ2XS] +
+                          cnt[tiled86::kIQ2S] + cnt[tiled86::kIQ3XXS] + cnt[tiled86::kIQ3S];
+        if (n86iq > 0) {
+            std::fprintf(stderr,
+                         "[glimmer] sm86_iq_tiled: IQ1M=%d IQ2XXS=%d IQ2XS=%d IQ2S=%d IQ3XXS=%d IQ3S=%d\n",
+                         cnt[tiled86::kIQ1M], cnt[tiled86::kIQ2XXS], cnt[tiled86::kIQ2XS],
+                         cnt[tiled86::kIQ2S], cnt[tiled86::kIQ3XXS], cnt[tiled86::kIQ3S]);
+        }
+        if (ntot + n86iq > 0) {
             std::fprintf(stderr,
                          "[glimmer] inplace_tiled: Q4K=%d Q6K=%d Q3K=%d Q2K=%d IQ4XS=%d Q5K=%d IQ3S=%d IQ3XXS=%d IQ2S=%d IQ2XS=%d (%.2f GiB, +0.0 MiB) in %.0f ms\n",
                          cnt[tiled86::kQ4K], cnt[tiled86::kQ6K], cnt[tiled86::kQ3K], cnt[tiled86::kQ2K], cnt[tiled86::kIQ4XS],
@@ -6592,8 +6647,10 @@ struct GlimmerEngine::Impl {
                                       r4_tiled_ptr(lw.wffn_up) != nullptr);
         const bool can_inp_tiled_gu = (lw.wffn_gate.sm86_tiled_kind == lw.wffn_up.sm86_tiled_kind &&
                                        tiled_ext::is_any_inplace_tiled(lw.wffn_gate.sm86_tiled_kind));
+        const bool can_iq_tiled_gu = (tiled86::is_iq_tiled(lw.wffn_gate.sm86_tiled_kind) &&
+                                      tiled86::is_iq_tiled(lw.wffn_up.sm86_tiled_kind));
         if (can_fuse_dn && allow_tc16(w) && T >= 4 && T <= 64 &&
-            w.ffn_q8_1 != nullptr && (can_r4_tiled_gu || can_inp_tiled_gu) &&
+            w.ffn_q8_1 != nullptr && (can_r4_tiled_gu || can_iq_tiled_gu || can_inp_tiled_gu) &&
             lw.wffn_gate.n_out == ff_dim && lw.wffn_up.n_out == ff_dim &&
             !is_float_qtype(lw.wffn_down.qtype) && lw.wffn_down.nvfp4_scale == 1.0f && (ff_dim & 255) == 0) {
             const bool time_gu = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
@@ -6607,6 +6664,11 @@ struct GlimmerEngine::Impl {
                 ? tiled86::launch_r4_tiled_ffn_gu_hetero_tc(
                     lw.wffn_gate.repack_mode, r4_tiled_ptr(lw.wffn_gate),
                     lw.wffn_up.repack_mode, r4_tiled_ptr(lw.wffn_up),
+                    w.q8_1, w.ffn_q8_1, lw.wffn_gate.n_in, ff_dim, T, w.stream)
+                : can_iq_tiled_gu
+                ? tiled86::launch_iq_tiled_ffn_gu_hetero_tc(
+                    lw.wffn_gate.sm86_tiled_kind, lw.wffn_gate.d_ptr,
+                    lw.wffn_up.sm86_tiled_kind, lw.wffn_up.d_ptr,
                     w.q8_1, w.ffn_q8_1, lw.wffn_gate.n_in, ff_dim, T, w.stream)
                 : tiled_ext::launch_any_tiled_ffn_gu_tc(
                     lw.wffn_gate.sm86_tiled_kind, lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr,
@@ -8605,6 +8667,7 @@ struct GlimmerEngine::Impl {
                 }
             } else if (allow_tc16(w) && T >= 4 && T <= 64 &&
                        ((r4_tiled_ptr(lw.wq) != nullptr && r4_tiled_ptr(lw.wgate) != nullptr) ||
+                        (tiled86::is_iq_tiled(lw.wq.sm86_tiled_kind) && tiled86::is_iq_tiled(lw.wgate.sm86_tiled_kind)) ||
                         (lw.wq.sm86_tiled_kind == lw.wgate.sm86_tiled_kind &&
                          tiled_ext::is_any_inplace_tiled(lw.wq.sm86_tiled_kind)))) {
                 const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
@@ -8618,6 +8681,11 @@ struct GlimmerEngine::Impl {
                     ? tiled86::launch_r4_tiled_hetero_pair_tc(
                         lw.wq.repack_mode, r4_tiled_ptr(lw.wq), w.q, lw.wq.n_out,
                         lw.wgate.repack_mode, r4_tiled_ptr(lw.wgate), w.attn_gate, lw.wgate.n_out,
+                        w.q8_1, lw.wq.n_in, T, w.stream)
+                    : tiled86::is_iq_tiled(lw.wq.sm86_tiled_kind) && tiled86::is_iq_tiled(lw.wgate.sm86_tiled_kind)
+                    ? tiled86::launch_iq_tiled_hetero_pair_tc(
+                        lw.wq.sm86_tiled_kind, lw.wq.d_ptr, w.q, lw.wq.n_out,
+                        lw.wgate.sm86_tiled_kind, lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
                         w.q8_1, lw.wq.n_in, T, w.stream)
                     : tiled_ext::launch_any_tiled_multi_tc(
                         lw.wq.sm86_tiled_kind,

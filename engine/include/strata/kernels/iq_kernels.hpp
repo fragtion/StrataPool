@@ -1,4 +1,4 @@
-// include/strata/kernels/iq_kernels.hpp - the i-quant formats (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
+// include/strata/kernels/iq_kernels.hpp - the i-quant formats (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
 // IQ4_NL) and Q2_0 on the GPU for the IQ2_XS / IQ3_XXS model files, and Q4_K / Q5_K / Q5_1 / Q8_0 for Unsloth's
 // UD-Q4_K_XL (gate/up Q4_K or Q5_K, down Q5_1 or Q8_0, a Q8_0 embedding).
 //
@@ -31,6 +31,11 @@ void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, vo
 void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void* stream);
 /// Rows `tokens[0..n_tok)` (device ids) of a GGUF embedding table (`row_bytes` per row; the table may be mapped
 /// host memory) dequantized to fp32, `n_embd` per row (a multiple of 256).
+/// PS5 (STRATA_PS5_EMBED_STAGED): out[i] = map[tokens[i]] (0 for a token outside the map or mapped to -1), for the
+/// compact draft-vocabulary table of a staged embedding.
+void iq_embed_remap(const int32_t* tokens, const int32_t* map, int64_t n_vocab, int32_t* out, int64_t n, void* stream);
+/// PS5: a device array 0..n-1.
+void iq_iota_i32(int32_t* out, int64_t n, void* stream);
 void iq_embed_rows(int ggml_type, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok,
                    int64_t n_embd, float* out, void* stream);
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIPCC__)

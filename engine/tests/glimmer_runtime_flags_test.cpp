@@ -172,6 +172,7 @@ void test_defaults() {
     assert(f.tap_pinned_override == -1);
     assert(!f.disable_iq_repack);
     assert(!f.disable_sm86_tiled);
+    assert(!f.disable_sm86_iq_tiled);
     assert(f.fuse_q8_epi);
     assert(f.pf_q8tile);
     assert(f.nc_deq_mib == -1);

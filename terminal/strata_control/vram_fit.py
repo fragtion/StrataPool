@@ -376,6 +376,8 @@ def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None
         return args, None, mtp_note
     if cfg.get("layer_split") or "--layer-split" in args:
         return args, None, ""
+    if "--kv-grow" in args and str((cfg.get("env") or {}).get("STRATA_PS5_KV_GROW_RESIDENT", "")).startswith("1"):
+        return args, None, mtp_note   # PS5: the K/V takes memory as the chat grows, in VRAM that is system RAM anyway; a RAM copy of it only costs
 
     def flag(name):
         return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None

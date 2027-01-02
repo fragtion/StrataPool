@@ -144,16 +144,53 @@ public:
     void* prefill_buffer() const { return prefill_buffer_; }
 #endif
 
+    // ---- PS5 (STRATA_PS5_EMBED_STAGED=1): the table stays in the GGUF (the page cache keeps the rows in use, and gives
+    // them back); a token's row is read when the host knows the token - where a graph's token ids are written for its
+    // launch (stage_slot, the graph gathers them with gather_slot) and on the prompt path (gather_host).  A token only
+    // the GPU knows (a draft chain's step input) is read from a pinned table of the drafter's vocabulary (gather_dev).
+    // The same bytes reach the same dequantizer: the rows are bit for bit the table's.  ~0.8 GiB of pinned RAM back.
+    enum { kSlotVerify = 0, kSlotMtp = 1, kSlotMtpPrefill = 2, kSlots = 3 };
+    static constexpr int64_t kSlotRows = 512;
+    bool staged() const { return staged_; }
+    /// the drafter's vocabulary (int32 token ids, rt/draft_vocab.bin) for the tokens only the GPU knows
+    bool load_draft_vocab(const std::string& path, std::string& err);
+    bool has_draft_table() const { return vdev_ != nullptr; }
+    /// rows of `n` host tokens into slot `slot` (fixed: a captured graph keeps its address); false: n > kSlotRows or a read failed
+    bool stage_slot(int slot, const int32_t* host_tokens, int64_t n) const;
+    /// the rows staged in `slot`, gathered (a graph captures this; the host stages before each launch)
+    void gather_slot(int slot, int64_t n, float* out, void* stream) const;
+    /// rows of `n` host tokens gathered now (the prompt path: no graph); waits for the buffer's previous use
+    bool gather_host(const int32_t* host_tokens, int64_t n, float* out, void* stream) const;
+
 private:
 #ifdef STRATA_Q4_LITE
     void* prefill_buffer_ = nullptr;
 #endif
+    bool read_rows(const int32_t* tokens, int64_t n, uint8_t* dst) const;
     void* host_ = nullptr;
     const void* dev_ = nullptr;
     uint64_t bytes_ = 0;
     size_t row_ = 0;
     int64_t n_embd_ = 0, n_vocab_ = 0;
     int type_ = -1;
+    bool staged_ = false;
+    int fd_ = -1;
+    uint64_t file_off_ = 0;
+    uint8_t* slot_host_[kSlots] = {};
+    const uint8_t* slot_dev_[kSlots] = {};
+    int32_t* ident_ = nullptr;          // device 0..kIdentRows-1
+    int64_t ident_rows_ = 0;
+    mutable void* eg_mu_ = nullptr;     // std::mutex*: the prompt path's staging (gather_host)
+    mutable uint8_t* eg_host_ = nullptr;
+    mutable const uint8_t* eg_dev_ = nullptr;
+    mutable int64_t eg_cap_ = 0;
+    mutable void* eg_ev_ = nullptr;
+    mutable bool eg_ev_live_ = false;
+    void* vhost_ = nullptr;             // the draft vocabulary's rows, pinned
+    const void* vdev_ = nullptr;
+    int32_t* vmap_ = nullptr;           // device: token -> row of the draft table, -1 outside it
+    mutable int32_t* vtmp_ = nullptr;   // device: the remapped ids of one gather_dev
+    int64_t vtmp_cap_ = 0;
 };
 void set_native_embed(const NativeEmbed* e);
 const NativeEmbed* native_embed();

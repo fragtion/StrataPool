@@ -115,8 +115,19 @@ bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s
                   const std::function<void(double, uint64_t)>& progress, double& waited, uint64_t& available);
 
 /// Bound a resident budget by RAM and commit capacity after headroom; leave 256 MiB more when clamping.
-/// Pass UINT64_MAX for commit when the platform does not report it.
+/// Pass UINT64_MAX for the initial RAM-only attempt or when the platform does not report commit capacity.
 uint64_t clamp_resident_budget(uint64_t requested, uint64_t physical, uint64_t commit, uint64_t headroom);
+
+struct ResidentRetry {
+    HostMemory memory;
+    uint64_t limit = 0;
+};
+
+/// The first attempt uses RAM alone. Only a host allocation failure (failed_bytes > 0) permits one smaller retry.
+/// An empty memory probe disables retries. Callbacks allow failure and page-file growth tests without large allocations.
+using ResidentAttempt = std::function<bool(const ResidentRetry*, uint64_t& failed_bytes, std::string& err)>;
+bool try_resident_allocation(const ResidentAttempt& attempt, const std::function<bool(HostMemory&)>& read_memory,
+                             uint64_t headroom, std::string& err);
 
 /// #3725: under WDDM every page-locked, mapped host buffer counts against the GPU's shared (non-local) segment, on each
 /// CUDA device it is mapped into, and the segment is about half the RAM; the commit capacity does not show that limit.
@@ -250,6 +261,43 @@ public:
     virtual void begin_layer(int64_t layer, const int32_t* ids, int64_t k) { (void) layer; (void) ids; (void) k; }
     /// Plan v0.3 P6: the DEVICE address of a pinned, mapped blob (the GPU can read it over PCIe), or null.
     virtual const uint8_t* device_alias(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
+    /// PS5 (STRATA_PS5_STAGE_PCIE): the DEVICE address of `blob` when it is one of this source's pinned stage buffers
+    /// (a file-tier expert just read for this layer), or null.
+    virtual const uint8_t* stage_alias(const uint8_t* blob) { (void) blob; return nullptr; }
+    /// PS5 (STRATA_PS5_STAGE_PCIE): claim the stage buffers of `experts` and start reading them in the background;
+    /// dev[i] = the device address of expert i's buffer (null: not staged here).  The plan can be published at once;
+    /// ps5_stage_end waits for the reads (false: one could not be read, its buffer does not hold it).
+    virtual int64_t ps5_stage_begin(int64_t layer, const int64_t* experts, int64_t n, const uint8_t** dev) {
+        (void) layer; (void) experts;
+        for (int64_t i = 0; i < n; ++i) dev[i] = nullptr;
+        return 0;
+    }
+    virtual bool ps5_stage_end(int64_t layer, const int64_t* experts, const uint8_t* const* dev, int64_t n) {
+        (void) layer; (void) experts; (void) dev; (void) n;
+        return true;
+    }
+    /// PS5 (STRATA_PS5_STAGE_GROW): a prompt of `n_tokens` starts (Prefill::run); the file tier may give back RAM it took
+    /// during the decode.  No-op elsewhere.
+    virtual void ps5_prompt_begin(int64_t n_tokens) { (void) n_tokens; }
+    /// PS5: the prompt begun by ps5_prompt_begin is read (Prefill::run returned); no-op elsewhere.
+    virtual void ps5_prompt_end() {}
+    /// PS5 (STRATA_PS5_STAGE_GROW): the server's picture reader is about to start (on = true): the file tier gives back the
+    /// RAM its decode took (the stage pool to its base) and takes none until on = false (the reader has stopped).  `need_mib`:
+    /// the RAM the reader needs.  1: done (`info`: what is free now), -1: refused (`info`: why; nothing is held), 0: not
+    /// this source (the caller does what it did before).
+    virtual int ps5_room_hold(bool on, int64_t need_mib, std::string& info) { (void) on; (void) need_mib; (void) info; return 0; }
+    /// PS5 (STRATA_PS5_RAM_TAIL_MIB): the RAM tier's tail is given back for the picture reader (ps5_room_hold): the adaptive
+    /// tier must not exchange experts meanwhile.
+    virtual bool ps5_tail_released() const { return false; }
+    /// PS5 (STRATA_PS5_RAM_TAIL_MIB): the K/V is about to take `need_bytes` of new memory (kvg_ensure, after its quiesce): the
+    /// RAM tier gives back releasable parts until MemAvailable covers it plus STRATA_PS5_KV_RESERVE_MIB.  Returns MiB given back.
+    virtual int64_t ps5_ram_make_room(int64_t need_bytes) { (void) need_bytes; return 0; }
+    /// PS5: the K/V shrank (kvg_trim gave its new memory back): parts it took may come back at the next quiet point.
+    virtual void ps5_kv_trimmed() {}
+    /// PS5: a request starts on a quiet device (after kv_quiesce): given-back RAM-tier parts may come back.
+    virtual void ps5_request_quiet() {}
+    /// PS5: how the RAM tier learns which experts the GPU cache holds now (a part's restore skips them).
+    virtual void ps5_set_gpu_query(std::function<bool(size_t)> q) { (void) q; }
     /// A file-backed source: start reading this expert's pages now (it will be needed by the CPU); no-op elsewhere.
     virtual void prefetch(int64_t layer, int64_t expert) { (void) layer; (void) expert; }
     /// A file-backed source: this expert lives in VRAM, so its pages need not stay in RAM - hand them back to the
@@ -667,6 +715,7 @@ struct ExpertDispatch {
     int pcie_num = 0;
     PcieModel pcie_model;          ///< Verifier::set_pcie_balance: the PCIe count from measured costs
     int64_t pcie_experts = 0;      ///< distinct experts the GPU read over PCIe in verify windows
+    int64_t ps5_stage_pcie = 0;    ///< of them, file-tier experts read from a pinned stage buffer (STRATA_PS5_STAGE_PCIE)
     /// #588: routed (token, expert) entries the GPU computed from outside its cache in verify windows: read over PCIe
     /// (--pcie-frac, kind 1) or on another GPU (kind 2).  In neither cache_hits nor cache_refused.
     int64_t offload_entries = 0;
@@ -819,7 +868,8 @@ public:
     /// CS-T, `budget_bytes` > 0 (`--resident-budget-gib`): only as many of those experts as fit `budget_bytes`, taken
     /// in `rank` order (the expert profile: the hottest after the GPU cache's), are copied; the rest stay on the
     /// mapped files (the SSD tier).  No lend region then (a lent slot's expert is read from the files).
-    /// Available memory is limited by both RAM and commit capacity on Windows.
+    /// The first attempt uses available RAM. After host allocation failure, Windows retries once with a smaller
+    /// budget limited by a fresh RAM/commit snapshot. A strict whole complement must still fit; only lending shrinks.
     /// #467: `budget_bytes` = `kResidentWhatFits` sizes that path from available memory minus headroom and the #403
     /// margin - the soft --resident-experts mode's second try when the whole complement does not fit;
     /// false when not even one expert fits.  On Windows the mapped experts leave the working set before any reading.
@@ -1047,6 +1097,9 @@ public:
     uint64_t release(int64_t layer, int64_t expert) override;
     bool pinned(int64_t layer, int64_t expert) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
+    const uint8_t* stage_alias(const uint8_t* blob) override;
+    int64_t ps5_stage_begin(int64_t layer, const int64_t* experts, int64_t n, const uint8_t** dev) override;
+    bool ps5_stage_end(int64_t layer, const int64_t* experts, const uint8_t* const* dev, int64_t n) override;
     bool pcie_layer(int64_t layer) const override;
     bool transient(int64_t layer, int64_t expert) const override;
     double cached_share(int64_t samples) const override;
@@ -1070,9 +1123,41 @@ public:
     /// against the queue's pressure, a speculative byte budget per decode window, a deadline per read.
     void warm_scored(int64_t layer, const int64_t* experts, const float* conf, int64_t n, int ahead) override;
     bool io_sched() const { return io_sched_; }
-    bool wants_scores() const override { return io_sched_ && io_pf_; }
+    bool wants_scores() const override { return (io_sched_ && io_pf_) || (ps5_ahead_n() > 0 && !direct_.empty()); }
     /// Not when the reads are unbuffered: the warmed pages would be read through the file cache, a second time.
-    bool warms() const override { return (!role_ptr_.empty() || io_pf_) && direct_.empty(); }
+    bool warms() const override { return ((!role_ptr_.empty() || io_pf_) && direct_.empty()) || (ps5_ahead_n() > 0 && !role_ptr_.empty()); }
+    /// PS5 (STRATA_PS5_DIRECT_AHEAD=N, unbuffered reads): up to N predicted experts of the next layer read ahead with
+    /// O_DIRECT into stage buffers, by one thread, after the current layer's own reads; 0 (unset): off.
+    static int ps5_ahead_n();
+    /// PS5: free the stage buffers past the first `keep` at a quiet point (returns how many; 0 when one was busy).
+    size_t ps5_trim_stage_pool(size_t keep, bool idle_only = false);
+    void ps5_prompt_begin(int64_t n_tokens) override;
+    void ps5_prompt_end() override;
+    int ps5_room_hold(bool on, int64_t need_mib, std::string& info) override;
+    bool ps5_tail_released() const override { return ps5_tail_released_; }
+    int64_t ps5_ram_make_room(int64_t need_bytes) override;
+    void ps5_kv_trimmed() override;
+    void ps5_request_quiet() override;
+    void ps5_set_gpu_query(std::function<bool(size_t)> q) override { ps5_in_gpu_ = std::move(q); }
+    std::function<bool(size_t)> ps5_in_gpu_;   ///< (layer * n_expert + expert) -> held by the GPU cache now
+    /// PS5: `(layer, expert)` belongs to a released part of the RAM tier: it comes back to its own place when the part is
+    /// restored, so nothing may give it another RAM place meanwhile (STRATA_RAM_ADAPT, the K/V demotion, the refill's
+    /// hand-over) - the restore would hold it twice and lose the other place.
+    bool ps5_part_stashed(int64_t layer, int64_t expert) const {
+        if (!ps5_tail_released_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+        const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+        return i < ps5_stashed_.size() && ps5_stashed_[i] != 0;
+    }
+    /// PS5 STRATA_PS5_KV_DEMOTE: `in`'s blob (already read, from the GPU slot the K/V takes) into `out`'s RAM place
+    /// (install_resident, with its checks: `out` held here, `in` not, no exchange staged).
+    bool ps5_install_resident(int64_t layer, int64_t in, int64_t out, const uint8_t* bytes) {
+        return install_resident(layer, in, out, bytes);
+    }
+    size_t stage_pool_size() { std::lock_guard<std::mutex> lk(stage_mu_); return stage_buf_.size(); }
+    /// PS5: the read-ahead's counters (blobs read ahead, of them asked for by a layer, dropped as late) for the report.
+    struct Ps5AheadCounters { uint64_t read = 0, used = 0, late = 0, batches = 0; double busy_ms = 0.0;
+                              uint64_t calls = 0, deeper = 0, seen = 0, ram = 0, lowconf = 0, cut = 0; };
+    Ps5AheadCounters ps5_ahead_counters() const;
     /// Of the blobs the file tier read for the decode, how many had been warmed for their layer beforehand.
     int64_t warmed_hits() const { return warm_hits_.load(std::memory_order_relaxed); }
     int64_t warmed() const { return warm_count_.load(std::memory_order_relaxed); }
@@ -1126,6 +1211,12 @@ public:
 #endif
 
 private:
+    bool pin_cache_complement_attempt(
+        const ExpertCache& cache, std::string& err, bool pin,
+        const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
+        uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
+        const detail::ResidentRetry* retry, uint64_t& failed_bytes,
+        const GpuFillFn* gpu_fill);
     const uint8_t* resident_blob(size_t index) const;
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's bytes from the mapped file(s) - experts.bin, or the three GGUF role slices - into `dst`.
@@ -1272,8 +1363,46 @@ private:
     // header has no cuda_runtime.h).
     struct StageBufFree {
         bool pinned = false;
+        bool registered = false;   ///< PS5 STRATA_PS5_STAGE_GROW: malloc'd + cudaHostRegister'ed (no TTM pages)
         void operator()(uint8_t* p) const noexcept;
     };
+    size_t ps5_stage_base_ = 0;          ///< PS5 STRATA_PS5_STAGE_GROW: the pool's size when the decode began to grow it
+    bool ps5_grow_failed_ = false;       ///< (under stage_mu_) a registration was refused: no more growing
+    bool ps5_grow_active_ = false;       ///< (under stage_mu_) a decode is claiming: the grower may add buffers
+    std::vector<uint8_t*> ps5_grow_free_;   ///< (under stage_mu_) page-locked buffers the grower made, not in the pool yet
+    std::vector<std::pair<uint8_t*, uint8_t*>> ps5_grow_dev_;   ///< (under stage_mu_) their device addresses: host -> device
+    std::vector<const uint8_t*> stage_dev_;   ///< (under stage_mu_) PS5: each pinned stage buffer's device address (null: none / not pinned)
+    std::thread ps5_grow_th_;
+    std::condition_variable ps5_grow_cv_;
+    bool ps5_grow_quit_ = false, ps5_grow_busy_ = false;
+    std::atomic<int> ps5_prompts_{0};    ///< PS5: prompts being read (Prefill::run): no growing meanwhile
+    bool ps5_room_held_ = false;         ///< PS5: ps5_room_hold(true) holds one count of ps5_prompts_ for the picture reader
+    std::atomic<bool> ps5_trim_wanted_{false};   ///< PS5: the grower's valve fired (RAM low): trim at the next quiet point
+    // PS5 STRATA_PS5_RAM_TAIL_MIB: the RAM tier (cache complement) is malloc'd and registered with the GPU in two parts at a
+    // blob boundary; ROCm maps registered memory at its host address, so complement_device_ + offset holds across both.  The
+    // tail [ps5_tail_cut_, complement_bytes_) - the coldest experts, the arena being in profile order - is given back while
+    // the picture reader runs (ps5_room_hold) and read again from the files afterwards.
+    uint64_t ps5_tail_cut_ = 0;           ///< start of the first releasable part; 0: off (one cudaHostAlloc arena as before)
+    std::vector<uint64_t> ps5_part_lo_, ps5_part_hi_;   ///< releasable part i = [lo, hi), ascending (STRATA_PS5_RAM_TAIL_PARTS)
+    std::vector<char> ps5_part_out_;      ///< part i given back (its experts read from the files)
+    std::vector<std::vector<std::pair<size_t, uint64_t>>> ps5_part_stash_;   ///< per part: (layer * n_expert + expert, offset)
+    std::vector<char> ps5_stashed_;       ///< per (layer * n_expert + expert): in a released part's stash (ps5_part_stashed)
+    bool ps5_tail_released_ = false;      ///< any part given back (the adaptive tier keeps running; a restore skips what it moved)
+    bool ps5_kv_wants_ = false;           ///< parts went to the K/V (ps5_ram_make_room) and it has not shrunk since
+    bool ps5_part_release(size_t i, std::string& why);
+    bool ps5_part_restore(size_t i, std::string& why);
+    size_t ps5_release_until(uint64_t want_avail, const char* who);   ///< parts from the end until MemAvailable >= want_avail
+    void ps5_restore_parts(uint64_t keep_after, size_t max_parts, const char* who);
+    void ps5_set_parts(const std::vector<uint64_t>& cuts, uint64_t bytes) {
+        ps5_tail_cut_ = cuts.front();
+        ps5_part_lo_ = cuts;
+        ps5_part_hi_.assign(cuts.begin() + 1, cuts.end());
+        ps5_part_hi_.push_back(bytes);
+        ps5_part_out_.assign(cuts.size(), 0);
+        ps5_part_stash_.assign(cuts.size(), {});
+    }
+    void ps5_grow_worker();
+    void ps5_grow_stop();
     std::mutex stage_mu_;
     std::vector<std::unique_ptr<uint8_t[], StageBufFree>> stage_buf_;
     std::vector<int64_t> stage_key_;
@@ -1326,6 +1455,28 @@ private:
     std::condition_variable io_cv_;
     std::deque<std::pair<int32_t, int32_t>> io_q_;   ///< (layer, expert) to read ahead
     bool io_quit_ = false;
+    // ---- PS5 (STRATA_PS5_DIRECT_AHEAD): the unbuffered read-ahead thread
+    struct Ps5AheadJob { int32_t layer, expert; float conf; uint64_t deadline; };
+    void ps5_ahead_submit(int64_t layer, const int64_t* experts, const float* conf, int64_t n, int ahead);
+    void ps5_ahead_worker();
+    void ps5_ahead_stop();
+    std::thread ps5_ahead_th_;
+    std::mutex ps5_ahead_mu_;
+    std::condition_variable ps5_ahead_cv_;
+    std::vector<Ps5AheadJob> ps5_ahead_q_;            ///< (under ps5_ahead_mu_) the newest predictions
+    bool ps5_ahead_quit_ = false;
+    std::atomic<int> ps5_demand_busy_{0};
+    std::vector<const uint8_t*> ps5_sp_host_;          ///< ps5_stage_begin: the host address of each expert's buffer
+    // the stage reads' persistent thread (one AIO context for the run: a thread per layer paid io_destroy's ~10 ms)
+    void ps5_sp_worker();
+    void ps5_sp_stop();
+    std::thread ps5_sp_th_;
+    std::mutex ps5_sp_mu_;
+    std::condition_variable ps5_sp_cv_;
+    std::vector<Fill> ps5_sp_todo_;                    ///< (under ps5_sp_mu_) the layer's claimed buffers to read
+    bool ps5_sp_has_ = false, ps5_sp_done_ = true, ps5_sp_quit_ = false;              ///< a layer's own unbuffered reads in flight (the read-ahead waits)
+    std::atomic<uint64_t> ps5_ahead_read_{0}, ps5_ahead_used_{0}, ps5_ahead_late_{0}, ps5_ahead_batches_{0}, ps5_ahead_us_{0};
+    std::atomic<uint64_t> ps5_ah_calls_{0}, ps5_ah_deeper_{0}, ps5_ah_seen_{0}, ps5_ah_ram_{0}, ps5_ah_lowconf_{0}, ps5_ah_cut_{0};
     // ---- 149-prefetch: the scheduled read-ahead (STRATA_IO_PF_SCHED=1)
     struct IoJob { int32_t layer, expert; float conf; uint64_t deadline; uint64_t bytes; };
     bool io_sched_ = false;
@@ -1443,6 +1594,12 @@ public:
     /// Plan v0.3 P6: a native pack without experts.bin takes its experts from the model's GGUF: `native` is the
     /// --native shard, and native_experts.txt names the other shards beside it (per layer, or per role in v4).
     void set_gguf(const std::string& native) { gguf_ = native; }
+    /// POOL: load only the experts of layers [lb, le) - a pool node holds its own range in RAM, which is what
+    /// lets PCs whose RAM could not hold the whole model run it together.  `blob` of any other layer is null (nothing
+    /// asks: the node's pool, cache and prompt path only touch its own layers).  Set before `open`.
+    void set_layer_range(int64_t lb, int64_t le) { range_lb_ = lb; range_le_ = le; }
+    /// the bytes actually held in RAM (the range's, or the whole layout's)
+    uint64_t held_bytes() const { return held_bytes_; }
     void close();
 
     bool mapped() const { return base_ != nullptr; }
@@ -1541,6 +1698,9 @@ private:
     /// index of the registered range holding [off, off + len), or -1
     int64_t pin_range_of(uint64_t off, uint64_t len) const;
     std::string gguf_;
+    int64_t range_lb_ = 0, range_le_ = -1;   ///< POOL: the layers held (-1: to the last)
+    uint64_t range_off_ = 0;                 ///< the layout offset of layer range_lb_ (base_ is biased by it)
+    uint64_t held_bytes_ = 0;
 };
 
 /// Plan v0.3 P6: checks native_experts.txt's GGUF spans against the files, before anything is read: each layer's
@@ -1646,10 +1806,11 @@ private:
 #endif
 /// Fills `dst` (lay.total bytes, the experts.bin layout) from the GGUF files, one role at a time.
 /// `unbuffered`: each chunk read past the file cache (Windows); `ready`: layer l is written only once
-/// *ready > l + 1 (an arena that is still being registered).
-/// `pad` (optional): the destination is the page-aligned padded layout (pin by need), see PadMap.
+/// *ready > l + 1 (an arena that is still being registered).  POOL: only the layers [lb, le) (le < 0: to the end);
+/// `dst` is still addressed as the whole layout (a range-sized arena hands its base biased back by the range's start).
+/// `pad` (optional): the destination is the page-aligned padded layout (pin by need), see PadMap; whole layout only.
 LoadStats load_experts_gguf(const std::string& native, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
                             int threads, bool unbuffered = false, const std::atomic<int>* ready = nullptr,
-                            const PadMap* pad = nullptr, bool drop_behind = false);
+                            int64_t lb = 0, int64_t le = -1, const PadMap* pad = nullptr, bool drop_behind = false);
 
 }  // namespace strata::core

@@ -7199,9 +7199,13 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                                     std::max<std::size_t>(std::size_t(10) << 30,
                                                           static_cast<std::size_t>(memory.available / 6)))
             : std::size_t(0);
-        const std::size_t safe_headroom = (have_mem && memory.available > host_headroom + (std::size_t(2) << 30))
+        std::size_t safe_headroom = (have_mem && memory.available > host_headroom + (std::size_t(2) << 30))
             ? host_headroom
             : (have_mem ? static_cast<std::size_t>(memory.available / 3) : std::size_t(0));
+        // StrataPool: STRATA_HY4_FLASH_HOST_FLOOR_GIB=N keeps N GiB of host RAM free instead of the 10-12 GiB rule
+        // (a dedicated 64 GB PC holds the resident experts with less; default unchanged).
+        if (const char* fv = std::getenv("STRATA_HY4_FLASH_HOST_FLOOR_GIB"); have_mem && fv != nullptr && std::atof(fv) >= 1.0)
+            safe_headroom = static_cast<std::size_t>(std::atof(fv) * double(1ull << 30));
         if (have_mem && required + safe_headroom > memory.available) {
             const char* ssd_env = std::getenv("STRATA_HY4_FLASH_SSD_STORE");
             const bool allow_ssd = (ssd_env == nullptr) || (std::atoi(ssd_env) != 0);
@@ -7240,10 +7244,14 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
 #ifdef _WIN32
         // Respect Windows WDDM/working-set pin ceiling: keep >= 12 GiB free RAM and cap pinned expert
         // pool at <= 50% of available physical RAM so OS + host-pinned token_embd (~740 MiB) stay healthy.
-        const size_t pin_budget = (have_mem && memory.available > (12ull << 30))
+        size_t pin_budget = (have_mem && memory.available > (12ull << 30))
             ? std::min<size_t>(static_cast<size_t>(memory.available / 2),
                                static_cast<size_t>(memory.available - (12ull << 30)))
             : std::size_t(0);
+        // STRATAPOOL: STRATA_HY4_FLASH_PIN_GIB=N sets this cap (N >= 1; the driver's own limit still applies). On a 64 GB PC the
+        // automatic one left 16 GiB of a 41 GiB pool pageable: 8.5K prompts at 170 instead of 228 tok/s, replies about 10% slower.
+        if (const char* v = std::getenv("STRATA_HY4_FLASH_PIN_GIB"); v && std::atoll(v) >= 1)
+            pin_budget = static_cast<size_t>(std::atoll(v)) << 30;
 #else
         const size_t pin_budget = std::numeric_limits<size_t>::max();
 #endif

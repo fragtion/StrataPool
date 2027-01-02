@@ -286,6 +286,8 @@ class Tokenizer:
         # token containing regex metacharacters (several do: `<|`, `[`, `(`) is matched literally.
         self._always_re = self._alt(always)
         self._special_re = self._alt(list(self.special_tokens))
+        # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
+        self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
         # Initialize once, rather than allocating a default dict and looking it up
         # through __dict__.setdefault on each encoded segment or decoded token.
         self._piece_ids: dict[str, list[int]] = {}
@@ -438,6 +440,15 @@ class Tokenizer:
         self._piece_ids.clear()
 
     def _encode_plain(self, text: str, marks: list | None = None, base_off: int = 0, base_toks: int = 0) -> list[int]:
+        # A chat sends every earlier message again each turn, and the text between two special tokens is encoded on
+        # its own, so a long piece (one message) is encoded once and its ids reused: the same ids, and no pre-tokenizer
+        # pass over the whole conversation each turn (a 190K-token one cost ~1.1 s on a 2.5 GHz Xeon before any cache).
+        long = marks is None and len(text) >= 1024   # (a caller that wants the resume marks needs the pass)
+        if long:
+            texts = self.__dict__.setdefault("_text_ids", {})
+            hit = texts.get(text)
+            if hit is not None:
+                return list(hit)
         out: list[int] = []
         if self.nfc:
             import unicodedata
@@ -475,6 +486,10 @@ class Tokenizer:
                     if ord(nxt) < 128 and not nxt.isspace():
                         marks.append((base_off + off, base_toks + len(out)))
                         last_mark = off
+        if long:
+            if len(texts) >= 256:
+                texts.clear()
+            texts[text] = list(out)
         return out
 
     def _encode_matching(self, text: str, pat, plain=(), marks: list | None = None) -> list[int]:

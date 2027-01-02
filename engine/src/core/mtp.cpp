@@ -300,7 +300,8 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
-    if (dense4_) cudaFree(dense4_);
+
+    if (owns_weights_ && dense4_) cudaFree(dense4_);
     for (int tr = 0; tr < 2; ++tr) {
         for (auto& e : round_exec_[tr]) if (e) cudaGraphExecDestroy(e);
         for (auto& e : step_exec_[tr]) if (e) cudaGraphExecDestroy(e);
@@ -486,6 +487,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         expert_layout_ = shared->expert_layout_;
         expert_blob_bytes_ = shared->expert_blob_bytes_;
         tensors_ = shared->tensors_;
+        dense4_ = shared->dense4_;
+        q4_off_ = shared->q4_off_;
+        hnorm_stream_ = shared->hnorm_stream_;
         owns_weights_ = false;
         owns_draft_head_ = false;
     }
@@ -1413,6 +1417,10 @@ bool MtpDrafter::dual_stream_active() const {
 #endif
 }
 
+bool MtpDrafter::retained_serial_catchup() const {
+    return !mtp_catchup_all() && !dual_stream_active() && !vocab_tier_.enabled();
+}
+
 namespace {
 // #474: what to change when the draft head's token subset does not fit the VRAM left - a smaller subset that setup
 // ships (data/draft_vocab_*.bin; their token counts below), and how to pick it.  The start used to stop at "the draft
@@ -1500,6 +1508,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         dhead_ = shared->dhead_;
         dhead_type_ = shared->dhead_type_;   // the subset's type (the main head's, or Q4_0): -1 failed every --batch-mtp step
         dvocab_ = shared->dvocab_;
+        dvocab_host_ = shared->dvocab_host_;
         n_dvocab_ = shared->n_dvocab_;
         dhead_packed_in_place_ = shared->dhead_packed_in_place_;
         vocab_tier_.init_shared_from(shared->vocab_tier_);
@@ -1878,7 +1887,8 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         g_mp.stamp(0, cs);
         auto record_embed_branch = [&](cudaStream_t e_cs, uint8_t* e_xq) {
             if (const NativeEmbed* ne = native_embed()) {   // plan v0.3 P6: the GGUF-form table
-                ne->gather_dev(tok_, T, emb_, e_cs);
+                if (ne->staged() && emb_slot_ >= 0) ne->gather_slot(emb_slot_, T, emb_, e_cs);   // PS5: rows staged with the tokens
+                else ne->gather_dev(tok_, T, emb_, e_cs);
             } else {
                 const auto* codes = (const uint8_t*) we->data;
                 const auto* scales = (const float*) (codes + we->codes_bytes);
@@ -2459,7 +2469,9 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
         copy_i32_from_mapped(tok_, m_tok_, T, cs_);
         copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
         copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
+        emb_slot_ = NativeEmbed::kSlotMtpPrefill;   // PS5 STRATA_PS5_EMBED_STAGED: h_tok_'s rows, staged per group
         const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)
+        emb_slot_ = -1;
         cudaError_t ie = cudaSuccess;
         if (finish_capture(cs_, ok, prefill_exec_[T], "prefill", err, &ie)) return true;
 #ifdef STRATA_Q4_LITE
@@ -2545,7 +2557,9 @@ bool MtpDrafter::record_round_body(int T, bool coupled, cudaStream_t cs, std::st
     kv_defer_rec_ = dual_stream_active();
     kv_pending_ = false;
     q_in_xq2_ = false;
+    emb_slot_ = NativeEmbed::kSlotMtp;   // PS5 STRATA_PS5_EMBED_STAGED: the round's tokens come from the host (h_tok_)
     ok = record_front(T, 0, cs, err);
+    emb_slot_ = -1;
     kv_defer_rec_ = false;
     if (ok) {
         if (T > 1) {
@@ -2867,6 +2881,8 @@ bool MtpDrafter::prepare_prefill(std::string& err) {
 
 // STRATA_MTP_PREFILL_SYNC: the prompt pass's per-group loop (see MtpDrafter::prefill); HIP's default
 static bool prefill_per_group_sync() {
+    // PS5 STRATA_PS5_EMBED_STAGED: the groups' embedding rows are staged per group in one slot: the synced loop
+    if (const NativeEmbed* ne = native_embed(); ne != nullptr && ne->staged()) return true;
     static const bool v = [] {
         if (const char* e = std::getenv("STRATA_MTP_PREFILL_SYNC")) return std::atoi(e) != 0;
 #if defined(STRATA_USE_HIP)
@@ -3007,6 +3023,11 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         const int T = (int) std::min<int64_t>(max_t_, n - c);
         if (cell0 + c + T <= first_needed) continue;
         if (!capture_prefill(T, err)) return false;
+        if (const NativeEmbed* ne = native_embed(); ne != nullptr && ne->staged() &&
+            !ne->stage_slot(NativeEmbed::kSlotMtpPrefill, &next_tokens[c], T)) {
+            err = "mtp prefill: the embedding rows could not be staged (STRATA_PS5_EMBED_STAGED)";
+            return false;
+        }
         for (int t = 0; t < T; ++t) {
             const int64_t cell = cell0 + c + t;
             h_tok_[t] = next_tokens[c + t];
@@ -3169,6 +3190,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         h_step_[row * 4 + 3] = (int32_t) (cell + 1);
         for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
     };
+    if (const NativeEmbed* ne = native_embed(); ne != nullptr && ne->staged() && !ne->stage_slot(NativeEmbed::kSlotMtp, tokens, T)) {
+        err = "mtp: the round's embedding rows could not be staged (STRATA_PS5_EMBED_STAGED)";
+        return false;
+    }
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
         put(t, p + t);
@@ -3527,6 +3552,10 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         h_step_[row * 4 + 3] = (int32_t) (cell + 1);
         for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
     };
+    if (const NativeEmbed* ne = native_embed(); ne != nullptr && ne->staged() && !ne->stage_slot(NativeEmbed::kSlotMtp, tokens, T)) {
+        err = "mtp: the round's embedding rows could not be staged (STRATA_PS5_EMBED_STAGED)";
+        return false;
+    }
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
         put(t, p + t);

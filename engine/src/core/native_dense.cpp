@@ -552,6 +552,25 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
 }
 
 void NativeDense::set_layer_range(int lb, int le) { g_layer_lb = lb; g_layer_le = le; }
+
+bool NativeDense::served_bytes(const std::vector<std::string>& shards, bool include_ple_key,
+                               std::map<std::string, uint64_t>& out, std::string& err) {
+    try {
+        for (const auto& path : shards) {
+            strata::GgufFile gguf(path);
+            for (const auto& tensor : gguf.tensors())
+                if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
+                    tensor.shape.size() == 2)
+                    out[tensor.name] = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
+                                                                                 (int) tensor.shape[1]);
+        }
+        return true;
+    } catch (const std::exception& error) {
+        err = std::string("native dense: ") + error.what();
+        return false;
+    }
+}
+
 #ifdef STRATA_Q4_LITE
 void NativeDense::set_tp2_rank(int rank) { g_tp2_rank = rank; }
 #endif
@@ -741,7 +760,8 @@ uint64_t NativeDense::bytes_in(int64_t lo, int64_t hi) const {
 }
 
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
-                       bool include_ple_key, int64_t layer_lo, int64_t layer_hi, bool defer_packed) {
+                       bool include_ple_key, int64_t layer_lo, int64_t layer_hi, bool defer_packed,
+                       const std::set<std::string>* skip) {
     auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
         if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
         const long l = std::strtol(name.c_str() + 4, nullptr, 10);
@@ -788,6 +808,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 strata::GgufFile gguf(path);
                 for (const auto& tensor : gguf.tensors()) {
                     if (eligible(tensor, include_ple_key) && !outside(tensor.name) &&
+                        !(skip != nullptr && skip->count(tensor.name)) &&   // POOL: another PC's layer, not loaded below either
                         (in_range(tensor.name) || tensor.name.find("ple") != std::string::npos) &&
                         p_seen.insert(tensor.name).second) {
                         auto found = table.table_.find(tensor.name);
@@ -1093,6 +1114,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
+                if (skip != nullptr && skip->count(tensor.name)) continue;   // POOL: another PC's layer
                 if (bf16_as_q8_0(tensor, ref)) {   // #4741: a BF16 projection of the pack, served as Q8_0
 #ifdef STRATA_Q4_LITE
                     const Tp2SliceSpec tsp = tp2_slice_for(tensor.name, ref.ne0, ref.ne1, tp2_r);
