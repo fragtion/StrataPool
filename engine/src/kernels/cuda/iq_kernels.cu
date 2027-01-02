@@ -7761,7 +7761,10 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     constexpr bool kDownSplit = kSplit<TD> || (TD == 7);
     constexpr bool kCanSub8 = kDownSplit && (TD != 8);
     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
-#if defined(__HIPCC__)
+#if defined(__gfx1013__)
+    constexpr bool kSub16Prefetch = false;   // PS5: its dot products are emulated, and with four rows' items loaded at once the kernel spills
+                                             // (Q2_K 264 VGPRs, Q3_K 76; none without): a window of GSQ-RCO Q3_K took 12-18% longer
+#elif defined(__HIPCC__)
     constexpr bool kSub16Prefetch = true;    // measured on gfx1031
 #else
     constexpr bool kSub16Prefetch = false;   // not measured on NVIDIA, where it adds registers (sm_86: 73 -> 82 to 78 -> 97)
