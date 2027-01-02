@@ -19843,9 +19843,11 @@ int main(int argc, char** argv) {
 #endif
         if (srcp != nullptr) srcp->ps5_kv_trimmed();   // PS5: RAM-tier parts the K/V took may come back
         char handed_note[96] = "";
+#ifndef STRATA_Q4_TP2   // the two-card trim above (CUDA) has no RAM-tier hand-over to count
         if (ps5_ram_follow)
             std::snprintf(handed_note, sizeof handed_note, "; %lld of them were in RAM too: their places went to other experts",
                           (long long) handed);
+#endif
         ++kvg.trims;
 #ifdef STRATA_Q4_TP2
         if (tp2_active) {
