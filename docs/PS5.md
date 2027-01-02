@@ -52,6 +52,8 @@ Strata's defaults have changed since that project's last version. In a config wr
 - add `--lookup-max-t 5`: longer look-ahead windows take GPU memory;
 - use `--prefill 2048` at 262K: this engine keeps more experts on the card, and with `4096` a 238K-token prompt was
   refused ("the K/V cannot grow to this prompt"). Shorter prompts read equally fast with both;
+- optional, for very long prompts: `--vram-reserve-mib 900` (700 by itself). More room to read in: a 238K-token prompt at
+  630 tok/s instead of 569 (GSQ-RCO IQ3_XXS, one run each), for about 3% less writing speed in short chats;
 - add `--conversation-spill-mib 0` if parked conversations should not be written to the drive;
 - add `"STRATA_SPEC_FIXED": "1"` to `env` (`--deterministic` used to set it): the length of a draft then follows a fixed
   table. With live timings the engine stopped drafting after a 238K-token chat, while experts still came from the drive.
